@@ -22,6 +22,14 @@ The goal is to make the engineering behind a VCS inspectable. Start with the loc
 
 ---
 
+## Start here: one commit, one interrupted write
+
+1. Follow the [quickstart](#quickstart) in a throwaway directory to create a repository and inspect a commit.
+2. Then, from an installed source checkout, run `python -m pytest -q tests/storage/test_index_crash.py` to inspect the checked-in recovery scenarios. [Read the tests](tests/storage/test_index_crash.py) alongside the [architecture notes](docs/architecture.md).
+3. Trace what belongs in the object store, the index and the write-ahead log. The recovery tests document particular interruption scenarios; they are not a guarantee against all data loss.
+
+For an interoperability discussion, see the [Git transport tests](tests/network/test_git_protocol.py) and the [test that checks CLI independence from system Git](tests/e2e_cli/test_no_git_usage.py).
+
 ## Feature Grid
 
 | Category | Capability | Implementation |
