@@ -51,6 +51,7 @@ A new command needs a module in `commands/`, a parser and a dispatch entry in
 3. `git tag v0.9.0 && git push origin v0.9.0`
 
 The release workflow runs the tests, builds the packages, installs and tries them
-on three systems, creates the GitHub release and publishes to PyPI.
+on three systems and creates the GitHub release. It also publishes to PyPI if the
+repository variable `PUBLISH_TO_PYPI` is `true`.
 
 By contributing you agree that your work is released under the [MIT License](LICENSE).

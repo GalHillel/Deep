@@ -36,7 +36,9 @@ jobs:
 
   pypi:
     # Uses trusted publishing: PyPI accepts this workflow without a token once the
-    # project lists it as a publisher.
+    # project lists it as a publisher. Until then this job is skipped: to turn it on,
+    # set the repository variable PUBLISH_TO_PYPI to "true".
+    if: vars.PUBLISH_TO_PYPI == 'true'
     needs: [ci, github]
     runs-on: ubuntu-latest
     environment:
