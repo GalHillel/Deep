@@ -1,50 +1,31 @@
-# Deep VCS Troubleshooting Guide
+# Troubleshooting
 
-This guide provides solutions to common issues you might encounter while using Deep VCS.
+With the environment variable `DEEP_DEBUG=1`, Deep shows tracebacks and log
+messages. `DEEP_TRACE_PACKET=1` shows the conversation with a server.
 
-## 1. Installation Issues
+| Message or symptom | What to do |
+|---|---|
+| `deep: command not found` | Run `pipx ensurepath` and open a new terminal, or use `python -m deep`. |
+| `Not a Deep repository` | You are outside a project, or it is a Git repository. See [Migrating from Git](migrating-from-git.md). |
+| `recovered 1 interrupted operation(s)` | A command was killed earlier and has now been completed or undone. Check with `deep status`. |
+| Another process holds a lock | Wait for the other `deep` command or Studio. A lock left by a crashed process is removed by itself. |
+| `would be overwritten` | Commit or `deep stash` your changes, then repeat. Nothing was changed. |
+| Every line of a file is modified after editing it on Windows | The editor changed line endings. Deep does not convert them. Set the editor to LF. |
+| Push is rejected | Someone else pushed. `deep pull`, then push again. |
+| Authentication failed, HTTPS | Set `GH_TOKEN` to a token that may write to the repository. |
+| Permission denied, SSH | Test with `ssh -T git@github.com`. Deep uses the same keys. |
+| `SSL: CERTIFICATE_VERIFY_FAILED` on macOS | Run `Install Certificates.command` from the Python folder in Applications. |
+| `p2p discover` finds nobody | Both sides need the same signing key and a network that allows UDP multicast. Many Wi-Fi networks do not. |
+| Studio opens without styles or editor | It loads them from a CDN and needs internet access. |
 
-### `deep: command not found`
-- **Cause**: The Python Scripts directory is not in your system's `PATH`.
-- **Solution**: 
-  - **Windows**: Add `C:\Users\<YourUser>\AppData\Roaming\Python\Python3x\Scripts` to your environment variables.
-  - **Unix**: Ensure `~/.local/bin` is in your `$PATH` via `export PATH=$PATH:~/.local/bin` in your `.bashrc` or `.zshrc`.
+## A damaged repository
 
-### `ModuleNotFoundError: No module named 'rich'`
-- **Cause**: Dependencies were not installed correctly.
-- **Solution**: Run `pip install -r requirements.txt` (if available) or `pip install rich cryptography aiohttp pydantic`.
+1. Copy the project directory, `.deep` included. Work on the copy.
+2. `deep fsck` lists what is wrong.
+3. `deep doctor --fix` moves damaged objects to `.deep/quarantine` and rebuilds the
+   index. It does not invent missing data.
+4. If a remote has the history, `deep fetch` brings back missing objects.
+   Otherwise clone again and copy your working files over.
 
-## 2. Repository Issues
-
-### `FATAL: Repository corrupted. HEAD points to invalid object...`
-- **Cause**: This usually happens if a write operation was interrupted or the filesystem experienced an error.
-- **Solution**: 
-  1. Run `deep doctor` to check for specific issues.
-  2. Run `deep rollback` to revert the last transaction (requires WAL enabled).
-  3. If all else fails, restore from a backup or a remote mirror.
-
-### `PermissionError` (Windows)
-- **Cause**: Another process (like an IDE or a background daemon) might be holding a lock on a file in the `.deep` directory.
-- **Solution**: Close any programs that might be accessing the repository and try again.
-
-## 3. Network & P2P
-
-### `Connection refused` when cloning or pulling
-- **Cause**: The remote daemon or server is not running or the port is blocked by a firewall.
-- **Solution**: 
-  - Ensure the target host is running `deep daemon`.
-  - Check your firewall settings for the port being used (default: 9090).
-
-### `Peer discovery failed`
-- **Cause**: Local network discovery (mDNS/UDP) might be disabled or blocked.
-- **Solution**: Ensure your machine is on the same subnet as your peers and that UDP traffic is allowed.
-
-## 4. AI Features
-
-### `AI suggestion failed` or `Connection error`
-- **Cause**: Deep needs an active internet connection to contact the AI platform (unless a local model is cached).
-- **Solution**: Check your internet connection and ensure your API tokens (if required) are valid in `deep config`.
-
----
-
-Still having trouble? Open an issue on our [GitHub repository](https://github.com/GalHillel/Deep/issues) or consult the [Architecture Guide](architecture.md).
+If Deep caused the damage, please [open an issue](https://github.com/GalHillel/Deep/issues)
+with the output of `deep fsck`.

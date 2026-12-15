@@ -1,0 +1,8 @@
+# Jobs run one after another in the project directory. The first failure stops
+# the run.
+jobs:
+  - name: lint
+    command: python -m compileall -q src
+  - name: test
+    command: python -m pytest -q
+    timeout: 900   # seconds; the default is 600

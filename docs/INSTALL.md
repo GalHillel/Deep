@@ -1,146 +1,49 @@
 # Installing Deep
 
-Deep is a system-level CLI tool. Install it once and use `deep` from any directory on your machine.
+Deep needs Python 3.9 or newer (`python --version`). It has two small
+dependencies, `rich` and `PyYAML`, and no compiled code of its own. A `git`
+program is not needed. `ssh` is needed for SSH remotes only; Windows 10 and
+later, macOS and most Linux distributions include it.
 
-## Requirements
+## With pipx (recommended)
 
-- **Python 3.9+** (check with `python --version`)
-- **No native C dependencies.** No Docker. No build tools. Pure Python.
+[pipx](https://pipx.pypa.io) gives Deep an environment of its own and puts the
+`deep` command on your PATH.
 
----
-
-## For Users — Permanent Global Install
-
-### Option A: pipx (Recommended)
-
-`pipx` isolates Deep's dependencies in a managed virtual environment while exposing the `deep` command globally on your `$PATH`.
-
-```bash
-python3 -m pip install --user pipx
-```
-
-```bash
-python3 -m pipx ensurepath
-```
-
-```bash
-pipx install git+https://github.com/GalHillel/Deep.git
-```
-
-```bash
+```console
+python -m pip install --user pipx
+python -m pipx ensurepath        # then open a new terminal
+pipx install deep-vcs
 deep version
 ```
 
-### Updating
+| | |
+|---|---|
+| Update | `pipx upgrade deep-vcs` |
+| Remove | `pipx uninstall deep-vcs` |
+| A specific version | `pipx install deep-vcs==0.9.0` |
+| The development version | `pipx install git+https://github.com/GalHillel/Deep.git` |
 
-```bash
-pipx upgrade deep-vcs
+`uv tool install deep-vcs` does the same if you use [uv](https://docs.astral.sh/uv/).
+
+## With pip
+
+```console
+python -m pip install deep-vcs
 ```
 
-### Option B: Global pip
+If `deep` is not found afterwards, the directory for Python scripts is not on
+your PATH. `python -m deep` works in any case.
 
-If you don't want to use `pipx`, a direct `pip` install works:
+## Optional: Python support in Deep Studio
 
-```bash
-pip install --user git+https://github.com/GalHillel/Deep.git
+Completion, go-to-definition and formatting of Python files in the web editor
+need two more packages:
+
+```console
+pipx install "deep-vcs[studio]"
 ```
 
-Ensure your Python `Scripts`/`bin` directory is on your `$PATH`.
+## From source
 
----
-
-## For Contributors — Development Mode
-
-Editable (`-e`) installs link the `deep` command directly to your local source tree. Every code change takes effect immediately — no reinstall needed.
-
-### Step 1: Clone
-
-```bash
-git clone https://github.com/GalHillel/Deep.git
-```
-
-```bash
-cd Deep
-```
-
-### Step 2: Virtual Environment
-
-```bash
-python3 -m venv .venv
-```
-
-macOS / Linux:
-
-```bash
-source .venv/bin/activate
-```
-
-Windows (PowerShell):
-
-```powershell
-.venv\Scripts\activate
-```
-
-### Step 3: Editable Install
-
-```bash
-pip install -e .
-```
-
-### Step 4: Verify
-
-```bash
-deep version
-```
-
-```bash
-pytest -n auto tests/ -q
-```
-
-All 991 tests should pass. If something fails on a clean clone, that's a bug — [open an issue](https://github.com/GalHillel/Deep/issues).
-
----
-
-## Uninstall
-
-If installed via `pipx`:
-
-```bash
-pipx uninstall deep-vcs
-```
-
-If installed via `pip`:
-
-```bash
-pip uninstall deep-vcs
-```
-
----
-
-## Troubleshooting
-
-### `deep: command not found`
-
-Your `$PATH` doesn't include the directory where `pipx` or `pip --user` installs binaries.
-
-```bash
-python -m pipx ensurepath
-```
-
-On Linux/macOS, manually add `~/.local/bin`. On Windows, add `%LOCALAPPDATA%\Programs\Python\Python3x\Scripts`.
-
-### `ModuleNotFoundError: No module named 'deep'`
-
-You're running the source code without installing it. Follow the [contributor setup](#for-contributors--development-mode) above.
-
-### Tests fail on Windows with `TimeoutExpired`
-
-Some network-related tests use background daemon processes. Increase the timeout by setting:
-
-```powershell
-$env:DEEP_TEST_TIMEOUT = "30"
-```
-
----
-
-**Next:** [User Guide](USER_GUIDE.md) · [CLI Reference](CLI_REFERENCE.md) · [Architecture](ARCHITECTURE.md)
+See [CONTRIBUTING](../CONTRIBUTING.md#setup).
