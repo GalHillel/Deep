@@ -61,6 +61,21 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  git-independence:
+    # Uses the wheel on a computer without Git, against a Git server on another one,
+    # and fails if any process or module belongs to another version control system.
+    name: Git Independence
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: bash tools/git_independence/check.sh dist/*.whl
+
   install:
     name: install on ${{ matrix.os }}
     needs: package
@@ -87,6 +102,7 @@ jobs:
         run: |
           set -e
           deep version
+          deep --version
           deep config --global user.name "CI"
           deep config --global user.email ci@example.com
           mkdir demo && cd demo

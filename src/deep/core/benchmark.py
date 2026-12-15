@@ -3,8 +3,8 @@ deep.core.benchmark
 ~~~~~~~~~~~~~~~~~~~
 Times everyday commands on a generated repository.
 
-Deep, and Git when it is compared, run as separate processes, so the numbers
-include starting the program. That is what a user waits for.
+Every command is a separate process, so the numbers include starting the
+program. That is what a user waits for.
 """
 
 from __future__ import annotations
@@ -19,8 +19,6 @@ import time
 from pathlib import Path
 from typing import Dict, List
 
-from deep.core import runtime_guard
-
 
 def _write_files(root: Path, count: int) -> None:
     """Text files of about 1 KB, 100 to a directory, the same every time."""
@@ -31,9 +29,9 @@ def _write_files(root: Path, count: int) -> None:
         path.write_text("".join(f"{rng.getrandbits(128):032x}\n" for _ in range(30)), encoding="ascii")
 
 
-def _measure(tool: List[str], root: Path, files: int, commits: int) -> Dict[str, float]:
-    env = {**os.environ, "GIT_AUTHOR_NAME": "Bench", "GIT_AUTHOR_EMAIL": "bench@localhost",
-           "GIT_COMMITTER_NAME": "Bench", "GIT_COMMITTER_EMAIL": "bench@localhost"}
+def measure(tool: List[str], root: Path, files: int, commits: int) -> Dict[str, float]:
+    """Seconds per step for a program that takes the same arguments as ``deep``."""
+    env = {**os.environ, "DEEP_AUTHOR_NAME": "Bench", "DEEP_AUTHOR_EMAIL": "bench@localhost"}
     times: Dict[str, float] = {}
 
     def run(label: str, *args: str) -> None:
@@ -60,17 +58,10 @@ def _measure(tool: List[str], root: Path, files: int, commits: int) -> Dict[str,
     return times
 
 
-def run_benchmark(files: int = 1000, commits: int = 20, compare_git: bool = False) -> Dict[str, Dict[str, float]]:
-    """Seconds per step, for ``deep`` and optionally ``git``."""
-    tools = {"deep": [sys.executable, "-m", "deep"]}
-    if compare_git:
-        git = shutil.which("git")
-        if git is None:
-            raise FileNotFoundError("git is not installed, so there is nothing to compare with")
-        tools["git"] = [git]
-        runtime_guard.deactivate()  # asked for: git is only measured
+def run_benchmark(files: int = 1000, commits: int = 20) -> Dict[str, float]:
+    """Seconds per step for this Deep."""
     directory = tempfile.mkdtemp(prefix="deep-benchmark-")
     try:
-        return {name: _measure(tool, Path(directory) / name, files, commits) for name, tool in tools.items()}
+        return measure([sys.executable, "-m", "deep"], Path(directory) / "deep", files, commits)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
