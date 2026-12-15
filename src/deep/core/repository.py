@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Optional, Union
+from typing import TYPE_CHECKING, Dict, Optional, Tuple, Union
 
 from deep.core.constants import DEEP_DIR
 from deep.core.refs import (
@@ -193,8 +193,32 @@ def read_pseudo_ref(dg_dir: Path, name: str) -> Optional[str]:
     return value if is_valid_sha(value) else None
 
 
+#: What ``deep commit`` can be in the middle of, and the file that says so.
+OPERATION_HEADS = {"merge": "MERGE_HEAD", "cherry-pick": "CHERRY_PICK_HEAD", "revert": "REVERT_HEAD"}
+
+
+def operation_in_progress(dg_dir: Path) -> Optional[Tuple[str, str]]:
+    """The operation that stopped at a conflict, and the commit it was applying.
+
+    A cherry-pick or revert belongs to the commit it started on (PICK_ONTO).
+    Once HEAD is elsewhere it is over, even if a crash left its files behind.
+    """
+    for operation, name in OPERATION_HEADS.items():
+        sha = read_pseudo_ref(dg_dir, name)
+        if sha and (operation == "merge" or read_pseudo_ref(dg_dir, "PICK_ONTO") == resolve_head(dg_dir)):
+            return operation, sha
+    return None
+
+
+def require_no_operation(dg_dir: Path) -> None:
+    found = operation_in_progress(dg_dir)
+    if found:
+        raise DeepError(f"a {found[0]} is already in progress. Commit it or run 'deep {found[0]} --abort'.")
+
+
 def clear_merge_state(dg_dir: Path) -> None:
-    for name in ("MERGE_HEAD", "MERGE_MSG"):
+    """Forget a merge, cherry-pick or revert. The message goes first: alone it would be used again."""
+    for name in ("MERGE_MSG", *OPERATION_HEADS.values(), "PICK_ONTO"):
         (dg_dir / name).unlink(missing_ok=True)
 
 
@@ -203,8 +227,9 @@ def require_nothing_staged(repo_root: Path) -> None:
     from deep.storage.index import read_index_no_lock
 
     dg_dir = repo_root / DEEP_DIR
-    if read_pseudo_ref(dg_dir, "MERGE_HEAD"):
-        raise DeepError("you are in the middle of a merge. Commit it or run 'deep merge --abort' first.")
+    found = operation_in_progress(dg_dir)
+    if found:
+        raise DeepError(f"you are in the middle of a {found[0]}. Commit it or run 'deep {found[0]} --abort' first.")
     if index_files(read_index_no_lock(dg_dir)) != commit_files(dg_dir / "objects", resolve_head(dg_dir)):
         raise DeepError("you have staged changes. Please commit or stash them before switching.")
 

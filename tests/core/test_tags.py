@@ -62,7 +62,7 @@ def test_annotated_tag(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
     obj = read_object(dg_dir / "objects", tag_sha)
     assert isinstance(obj, Tag)
     assert obj.tag_name == "v2.0"
-    assert obj.message == "Release 2"
+    assert obj.message == "Release 2\n"  # as Git writes it
     assert "Test Tagger" in obj.tagger
 
 

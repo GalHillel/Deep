@@ -284,7 +284,7 @@ class Commit(DeepObject):
     message: str = ""
     timestamp: int = field(default_factory=lambda: int(time.time()))
     timezone: str = field(default_factory=get_local_timezone_offset)
-    sequence_id: int = 0
+    sequence_id: int = 0  #: written by versions before 0.10; only kept
     signature: Optional[str] = None
     committer_timestamp: Optional[int] = None
     committer_timezone: Optional[str] = None

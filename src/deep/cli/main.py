@@ -84,6 +84,8 @@ def build_parser() -> argparse.ArgumentParser:
   \033[1mcheckout\033[0m   Switch branches or restore files
   \033[1mmerge\033[0m      Join two or more development histories
   \033[1mrebase\033[0m     Reapply commits on top of another base tip
+  \033[1mcherry-pick\033[0m Apply the change of a commit to the current branch
+  \033[1mrevert\033[0m     Take back the change of a commit with a new commit
   \033[1mtag\033[0m        Create or delete a tag object
 
 \033[1;36m⚓️ COLLABORATION\033[0m
@@ -125,9 +127,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 \033[1;36m💡 TIPS\033[0m
   \033[1;34mdeep <command> --help\033[0m  # Detailed help for any command
-  \033[1;34mdeep version\033[0m         # Show version and logo
+  \033[1;34mdeep version\033[0m         # Show the version, also: deep --version
 """,
     )
+    parser.add_argument("--version", action="version", version=f"Deep version {VERSION}",
+                        help="Show the version and exit")
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
     # Group: Core Commands
@@ -372,6 +376,54 @@ def build_parser() -> argparse.ArgumentParser:
     p_merge.add_argument("-m", "--message", help="The message of the merge commit")
     p_merge.add_argument("--allow-unrelated-histories", action="store_true", dest="allow_unrelated", help="Merge histories without a common commit")
     p_merge.add_argument("--no-ff", action="store_true", help="Force a merge commit even if a fast-forward is possible")
+
+    # ── cherry-pick, revert ──────────────────────────────────────────
+    p_pick = sub.add_parser(
+        "cherry-pick",
+        help="Apply the change of a commit to the current branch",
+        description="Make a new commit with the change that each given commit made.\n\n"
+                    "The author, author date and message are kept. If a change collides with the\n"
+                    "current branch, the conflict is left in the files as in a merge.",
+        epilog="""
+\033[1mEXAMPLES:\033[0m
+
+  \033[1;34m⚓️ deep cherry-pick 3f2a91c\033[0m
+     Bring one commit to the current branch.
+
+  \033[1;34m⚓️ deep cherry-pick -x hotfix~1 hotfix\033[0m
+     Bring two commits, and name the originals in the messages.
+
+  \033[1;34m⚓️ deep cherry-pick --abort\033[0m
+     Cancel a cherry-pick that stopped at a conflict.
+""",
+        formatter_class=argparse.RawTextHelpFormatter,
+    )
+    p_pick.add_argument("commits", nargs="*", help="The commits to apply, in this order")
+    p_pick.add_argument("-x", action="store_true", dest="record_origin", help="Add the ID of the original commit to the message")
+    p_revert = sub.add_parser(
+        "revert",
+        help="Take back the change of a commit with a new commit",
+        description="Make a new commit that undoes what each given commit changed.\n\n"
+                    "History is not rewritten, so this is the way to undo a commit that others\n"
+                    "already have. 'deep rollback' undoes your last, unshared operation.",
+        epilog="""
+\033[1mEXAMPLES:\033[0m
+
+  \033[1;34m⚓️ deep revert HEAD\033[0m
+     Undo the last commit with a new one.
+
+  \033[1;34m⚓️ deep revert -m 1 3f2a91c\033[0m
+     Undo a merge, seen from the branch it was merged into.
+
+  \033[1;34m⚓️ deep revert --abort\033[0m
+     Cancel a revert that stopped at a conflict.
+""",
+        formatter_class=argparse.RawTextHelpFormatter,
+    )
+    p_revert.add_argument("commits", nargs="*", help="The commits to undo, in this order")
+    for p in (p_pick, p_revert):
+        p.add_argument("-m", "--mainline", type=int, metavar="PARENT", help="For a merge: the number of the parent to compare with, from 1")
+        p.add_argument("--abort", action="store_true", help="Cancel the operation that stopped at a conflict")
 
     # ── rm ──────────────────────────────────────────────────────────
     p_rm = sub.add_parser(
@@ -1029,15 +1081,11 @@ If a commit does not apply, nothing is changed. Use 'deep merge' to resolve the 
   \033[1;34m⚓️ deep benchmark\033[0m
      Time Deep with 1000 files and 20 further commits.
 
-  \033[1;34m⚓️ deep benchmark --compare-git\033[0m
-     Run the same steps with Git.
-
   \033[1;34m⚓️ deep benchmark --report\033[0m
      Also write the results to benchmark_report.json.
 """,
         formatter_class=argparse.RawTextHelpFormatter,
     )
-    p_benchmark.add_argument("--compare-git", action="store_true", help="Also time Git")
     p_benchmark.add_argument("--files", type=int, default=1000, help="Number of files (default: 1000)")
     p_benchmark.add_argument("--commits", type=int, default=20, help="Number of further commits (default: 20)")
     p_benchmark.add_argument("--report", action="store_true", help="Write the results to benchmark_report.json")
@@ -1391,6 +1439,10 @@ def main(argv: list[str] | None = None) -> None:
         from deep.commands.checkout_cmd import run # type: ignore[import]
     elif args.command == "merge":
         from deep.commands.merge_cmd import run # type: ignore[import]
+    elif args.command == "cherry-pick":
+        from deep.commands.cherry_pick_cmd import run_cherry_pick as run # type: ignore[import]
+    elif args.command == "revert":
+        from deep.commands.cherry_pick_cmd import run_revert as run # type: ignore[import]
     elif args.command == "inspect-tree":
         from deep.commands.inspect_tree_cmd import run # type: ignore[import]
     elif args.command == "commit-graph":
@@ -1556,7 +1608,7 @@ def main(argv: list[str] | None = None) -> None:
     # --- Background Auto-Maintenance Hook ---
     # Triggered after some commands if enough time has passed.
     # Commands that frequently modify the repo are good candidates.
-    if args.command in ("commit", "push", "pull", "merge", "add"):
+    if args.command in ("commit", "push", "pull", "merge", "cherry-pick", "revert", "add"):
         try:
             from deep.core.repository import find_repo # type: ignore[import]
             from deep.core.maintenance import run_maintenance # type: ignore[import]

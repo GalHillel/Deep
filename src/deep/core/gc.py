@@ -51,7 +51,7 @@ def root_objects(dg_dir: Path) -> Dict[str, str]:
     for name, sha in all_ref_shas(dg_dir).items():
         add(sha, name)
     add(resolve_head(dg_dir), "HEAD")
-    for name in ("MERGE_HEAD", "ORIG_HEAD"):
+    for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "ORIG_HEAD"):
         add(read_pseudo_ref(dg_dir, name), name)
     for sha in get_stash_list(dg_dir):
         add(sha, "stash")

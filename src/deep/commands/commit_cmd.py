@@ -10,7 +10,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from deep.core.constants import DEEP_DIR
 from deep.core.errors import DeepCLIException, DeepError
@@ -18,7 +18,7 @@ from deep.core.hooks import run_hook
 from deep.core.identity import author_identity, commit_time
 from deep.core.refs import (get_current_branch, is_ancestor, resolve_head, update_branch_no_lock,
                             update_head_no_lock)
-from deep.core.repository import clear_merge_state, find_repo, read_pseudo_ref
+from deep.core.repository import clear_merge_state, find_repo, operation_in_progress, read_pseudo_ref
 from deep.core.worktree import build_tree, index_files
 from deep.storage.index import DeepIndex, read_index, read_index_no_lock
 from deep.storage.objects import Commit, read_object
@@ -76,9 +76,19 @@ def _merge_parent(dg_dir: Path, head: Optional[str]) -> Optional[str]:
     return merge_head
 
 
+def _pick_in_progress(dg_dir: Path) -> Optional[Tuple[str, str]]:
+    """The cherry-pick or revert that this commit finishes."""
+    found = operation_in_progress(dg_dir)
+    if found is None and any(read_pseudo_ref(dg_dir, n) for n in ("CHERRY_PICK_HEAD", "REVERT_HEAD")):
+        clear_merge_state(dg_dir)  # left over from a crash after the commit
+    return found if found and found[0] != "merge" else None
+
+
 def _default_message(args, dg_dir: Path, amended: Optional[Commit]) -> str:
     if amended is not None:
         return amended.message
+    if operation_in_progress(dg_dir) is None:
+        return ""
     try:
         return (dg_dir / "MERGE_MSG").read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -139,19 +149,20 @@ def _sign(dg_dir: Path, commit: Commit) -> None:
 def make_commit(objects_dir: Path, tree_sha: str, parents: List[str], message: str,
                 identity: str, *, author: Optional[str] = None,
                 author_time: Optional[int] = None, author_timezone: Optional[str] = None) -> Commit:
-    """A commit object for a tree. Author data defaults to the committer's."""
+    """A commit object for a tree. Author data defaults to the committer's.
+
+    Nothing is added that Git would not write, so the same commit has the same
+    ID in both.
+    """
     now, timezone = commit_time()
-    sequence = 0
     for parent in parents:
-        obj = read_object(objects_dir, parent)
-        if not isinstance(obj, Commit):
+        if not isinstance(read_object(objects_dir, parent), Commit):
             raise DeepError(f"parent {parent} is not a commit")
-        sequence = max(sequence, obj.sequence_id)
     commit = Commit(
-        tree_sha=tree_sha, parent_shas=list(parents), message=message,
+        tree_sha=tree_sha, parent_shas=list(parents), message=message.strip("\n") + "\n",
         author=author or identity, committer=identity,
         timestamp=now if author_time is None else author_time,
-        timezone=author_timezone or timezone, sequence_id=sequence + 1,
+        timezone=author_timezone or timezone,
     )
     if (commit.timestamp, commit.timezone) != (now, timezone):
         commit.committer_timestamp, commit.committer_timezone = now, timezone
@@ -184,6 +195,9 @@ def run(args) -> None:
         merging = _merge_parent(dg_dir, head)
         if amend and merging:
             raise _fail("you are in the middle of a merge: cannot amend.")
+        pick = _pick_in_progress(dg_dir)
+        if amend and pick:
+            raise _fail(f"you are in the middle of a {pick[0]}: cannot amend.")
         tree = build_tree(objects_dir, index_files(index))
         if head and not (allow_empty or amend or merging):
             if read_object(objects_dir, head).tree_sha == tree:
@@ -223,7 +237,13 @@ def run(args) -> None:
                                  author_timezone=amended.timezone)
         else:
             parents = [p for p in (head, merging) if p]
-            commit = make_commit(objects_dir, tree_sha, parents, message, identity)
+            pick = _pick_in_progress(dg_dir)
+            picked = read_object(objects_dir, pick[1]) if pick and pick[0] == "cherry-pick" else None
+            if picked:  # the change is still its author's
+                commit = make_commit(objects_dir, tree_sha, parents, message, identity, author=picked.author,
+                                     author_time=picked.timestamp, author_timezone=picked.timezone)
+            else:
+                commit = make_commit(objects_dir, tree_sha, parents, message, identity)
         if getattr(args, "sign", False):
             _sign(dg_dir, commit)
         commit_sha = commit.write(objects_dir)

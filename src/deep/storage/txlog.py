@@ -27,7 +27,7 @@ KEEP_RECORDS = 1000
 
 #: Operations that also rewrite tracked files.
 CHANGES_WORKTREE = frozenset({"checkout", "reset-hard", "merge", "merge-ff", "merge-3way",
-                              "rebase", "pull", "rollback"})
+                              "rebase", "pull", "rollback", "cherry-pick", "revert"})
 RECOVERABLE = CHANGES_WORKTREE | {"commit", "reset-soft", "reset-mixed"}
 
 

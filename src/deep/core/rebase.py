@@ -57,7 +57,6 @@ def replay(repo_root: Path, dg_dir: Path, head: str, onto: str) -> str:
     identity = author_string(repo_root, warn=True)
     tip = onto
     files = commit_files(objects_dir, onto)
-    tip_commit = read_object(objects_dir, onto)
     for sha in commits_to_replay(dg_dir, head, onto):
         commit = read_object(objects_dir, sha)
         before = commit_files(objects_dir, commit.parent_shas[0]) if commit.parent_shas else {}
@@ -74,8 +73,7 @@ def replay(repo_root: Path, dg_dir: Path, head: str, onto: str) -> str:
             tree_sha=build_tree(objects_dir, files), parent_shas=[tip],
             author=commit.author, timestamp=commit.timestamp, timezone=commit.timezone,
             committer=identity, committer_timestamp=now, committer_timezone=timezone,
-            message=commit.message, sequence_id=tip_commit.sequence_id + 1,
+            message=commit.message,
         )
         tip = replayed.write(objects_dir)
-        tip_commit = replayed
     return tip

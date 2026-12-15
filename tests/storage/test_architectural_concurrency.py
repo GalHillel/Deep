@@ -68,13 +68,7 @@ def test_high_concurrency_commits(tmp_path: Path):
     from deep.core.graph import get_history_graph
     history = get_history_graph(dg_dir, head_sha)
     assert len(history) > 0
-    
-    # Check that sequence IDs are unique-ish or at least don't crash
-    seq_ids = set()
     for node in history:
-        commit = node.commit
-        assert isinstance(commit, Commit)
-        seq_ids.add(commit.sequence_id)
-    
+        assert isinstance(node.commit, Commit)
+
     print(f"Total commits in history: {len(history)}")
-    print(f"Max sequence ID: {max(seq_ids) if seq_ids else 0}")

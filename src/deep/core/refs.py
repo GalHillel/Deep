@@ -20,7 +20,8 @@ from deep.utils.utils import AtomicWriter, DeepError
 
 _INVALID_REF_CHARS = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
-_PSEUDO_REFS = ("ORIG_HEAD", "MERGE_HEAD", "FETCH_HEAD", "REBASE_HEAD")
+_PSEUDO_REFS = ("ORIG_HEAD", "MERGE_HEAD", "FETCH_HEAD", "REBASE_HEAD",
+                "CHERRY_PICK_HEAD", "REVERT_HEAD")
 
 
 class AmbiguousRevisionError(DeepError):

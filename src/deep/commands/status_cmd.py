@@ -12,7 +12,7 @@ from deep.core.errors import DeepCLIException
 from deep.core.refs import get_current_branch, resolve_head
 from deep.core.constants import DEEP_DIR
 from deep.core.diff import index_changes, print_changes
-from deep.core.repository import find_repo, read_pseudo_ref
+from deep.core.repository import find_repo, operation_in_progress
 from deep.core.status import compute_status
 from deep.utils.ux import Color
 
@@ -114,14 +114,14 @@ def run(args) -> None:  # type: ignore[no-untyped_def]
             print(f"Your branch is up to date with '{status.remote}/{status.remote_branch}'.")
         print()
 
-    merging = read_pseudo_ref(dg_dir, "MERGE_HEAD")
-    if merging:
-        print(f"Merge of {merging[:7]} in progress.")
+    found = operation_in_progress(dg_dir)
+    if found:
+        print(f"{found[0].capitalize()} of {found[1][:7]} in progress.")
         if status.conflicted:
             print("  (fix the conflicts and run 'deep add', then 'deep commit')")
         else:
             print("  (all conflicts fixed: run 'deep commit' to finish)")
-        print("  (use 'deep merge --abort' to cancel it)\n")
+        print(f"  (use 'deep {found[0]} --abort' to cancel it)\n")
 
     if status.conflicted:
         print(Color.wrap(Color.BOLD + Color.RED, "Unmerged files:"))
@@ -161,5 +161,5 @@ def run(args) -> None:  # type: ignore[no-untyped_def]
         print_changes(index_changes(repo_root))
         print()
 
-    if not has_staged and not has_unstaged and not status.untracked and not status.conflicted and not merging:
+    if not has_staged and not has_unstaged and not status.untracked and not status.conflicted and not found:
         print(Color.wrap(Color.GREEN, "nothing to commit, working tree clean"))
