@@ -118,12 +118,6 @@ def write_flush(stream: BinaryIO) -> None:
     stream.flush()
 
 
-def write_delim(stream: BinaryIO) -> None:
-    """Write a delimiter-pkt (0001) to the stream."""
-    stream.write(DELIM_PKT)
-    stream.flush()
-
-
 def read_pkt_lines(stream: BinaryIO) -> List[bytes]:
     """Read pkt-lines until a flush-pkt is received.
 
@@ -137,43 +131,3 @@ def read_pkt_lines(stream: BinaryIO) -> List[bytes]:
             break
         lines.append(pkt)
     return lines
-
-
-def read_sideband(stream: BinaryIO) -> Optional[bytes]:
-    """Read a pkt-line with sideband-64k demuxing.
-
-    Sideband channels:
-        1 = pack data
-        2 = progress messages
-        3 = fatal error
-
-    Returns:
-        Pack data bytes (channel 1), or None on flush.
-
-    Raises:
-        RuntimeError: On server error (channel 3).
-    """
-    pkt = read_pkt_line(stream)
-    if pkt is None:
-        return None
-
-    if not pkt:
-        return b""
-
-    channel = pkt[0]
-    payload = pkt[1:]
-
-    if channel == 1:
-        return payload
-    elif channel == 2:
-        # Progress message
-        msg = payload.decode("utf-8", errors="replace").strip()
-        if os.environ.get("DEEP_DEBUG"):
-            print(f"remote: {msg}", file=sys.stderr)
-        return read_sideband(stream)  # Skip progress, read next
-    elif channel == 3:
-        error_msg = payload.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"Server error: {error_msg}")
-    else:
-        # Unknown channel, treat as data
-        return pkt

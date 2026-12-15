@@ -9,30 +9,25 @@ Handles push/fetch requests via PKT-LINE and packfiles.
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import os
-import shutil
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Optional
 
-from deep.storage.objects import (
-    read_object,
-    Commit,
-    Tree,
-    get_reachable_objects,
-)
-from deep.storage.pack import unpack, create_pack
-from deep.core.refs import update_branch, resolve_head, list_branches, get_branch
 from deep.core.constants import DEEP_DIR
-from deep.network.protocol import AsyncPktLineStream, AsyncSidebandStream, BAND_DATA, BAND_PROGRESS, BAND_ERROR
+from deep.network.local import list_refs, receive_ref
+from deep.network.negotiation import check_complete, objects_to_send
+from deep.network.protocol import AsyncPktLineStream, AsyncSidebandStream
+from deep.storage import odb
+from deep.storage.objects import get_reachable_objects
+from deep.storage.pack import create_pack, unpack
 
 
 class DeepDaemon:
     """Async TCP server for Deep remote operations."""
 
-    def __init__(self, repo_root: Path, host: str = "0.0.0.0", port: int = 8888):
+    def __init__(self, repo_root: Path, host: str = "127.0.0.1", port: int = 8888):
         self.repo_root = repo_root
         self.dg_dir = repo_root / DEEP_DIR
         self.host = host
@@ -45,7 +40,7 @@ class DeepDaemon:
             self.handle_client, self.host, self.port
         )
         addr = self.server.sockets[0].getsockname()
-        print(f"Deep Daemon listening on {addr}")
+        print(f"Deep Daemon listening on {addr}", flush=True)
         try:
             async with self.server:
                 await self.server.serve_forever()
@@ -58,7 +53,6 @@ class DeepDaemon:
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         """Handle an incoming client connection."""
-        addr = writer.get_extra_info('peername')
         stream = AsyncPktLineStream(reader, writer)
         try:
             # 1. Handshake
@@ -82,7 +76,7 @@ class DeepDaemon:
                 if not line: # Empty packet or EOF (IncompleteReadError will be raised for real EOF)
                     continue
                 
-                parts = line.decode("ascii").split()
+                parts = line.decode("utf-8").split()
                 if not parts: continue
                 cmd = parts[0]
                 
@@ -94,15 +88,15 @@ class DeepDaemon:
                     try:
                         platform_repo.relative_to(repos_base)
                     except ValueError:
-                        await stream.write(f"error invalid repo path: {repo_name}".encode("ascii"))
+                        await stream.write(f"error invalid repo path: {repo_name}".encode("utf-8"))
                         await stream.flush()
                         continue
                         
                     if platform_repo.exists():
                         dg_dir = platform_repo
-                        await stream.write(f"ok selected: {repo_name}".encode("ascii"))
+                        await stream.write(f"ok selected: {repo_name}".encode("utf-8"))
                     else:
-                        await stream.write(f"error repo not found: {repo_name}".encode("ascii"))
+                        await stream.write(f"error repo not found: {repo_name}".encode("utf-8"))
                     await stream.flush()
                 
                 elif cmd == "auth":
@@ -110,7 +104,7 @@ class DeepDaemon:
                     user = user_manager.authenticate_token(token)
                     if user:
                         current_user = user.username
-                        await stream.write(f"ok authenticated as: {current_user}".encode("ascii"))
+                        await stream.write(f"ok authenticated as: {current_user}".encode("utf-8"))
                     else:
                         await stream.write(b"error invalid token")
                     await stream.flush()
@@ -119,7 +113,7 @@ class DeepDaemon:
                     # Check write permission
                     access = AccessManager(dg_dir)
                     if not access.has_permission(current_user, "write"):
-                        await stream.write(f"error permission denied for {current_user}".encode("ascii"))
+                        await stream.write(f"error permission denied for {current_user}".encode("utf-8"))
                         await stream.flush()
                         # To avoid stream desync, we must close the connection on push permission error
                         # as we don't want to consume a potentially huge packfile.
@@ -130,18 +124,22 @@ class DeepDaemon:
                     # Check read permission
                     access = AccessManager(dg_dir)
                     if not access.has_permission(current_user, "read"):
-                        await stream.write(f"error permission denied for {current_user}".encode("ascii"))
+                        await stream.write(f"error permission denied for {current_user}".encode("utf-8"))
                         await stream.flush()
                         continue
                     await self.handle_fetch(stream, dg_dir, parts[1:])
                 
                 elif cmd == "ls-refs":
+                    if not AccessManager(dg_dir).has_permission(current_user, "read"):
+                        await stream.write(f"error permission denied for {current_user}".encode("utf-8"))
+                        await stream.flush()
+                        continue
                     await self.handle_ls_refs(stream, dg_dir, parts[1:])
                 
                 elif cmd == "quit":
                     break
                 else:
-                    await stream.write(f"error unknown command: {cmd}".encode("ascii"))
+                    await stream.write(f"error unknown command: {cmd}".encode("utf-8"))
                     await stream.flush()
 
         except (asyncio.IncompleteReadError, ConnectionResetError, ConnectionAbortedError, OSError, asyncio.TimeoutError) as e:
@@ -156,7 +154,7 @@ class DeepDaemon:
             traceback.print_exc(file=sys.stderr)
             try:
                 if not writer.is_closing():
-                    await stream.write(f"error internal server error".encode("ascii"))
+                    await stream.write("error internal server error".encode("utf-8"))
                     await stream.flush()
             except Exception:
                 pass
@@ -171,174 +169,116 @@ class DeepDaemon:
     MAX_PACK_SIZE = 500 * 1024 * 1024 # 500MB Limit
 
     async def handle_push(self, stream: AsyncPktLineStream, dg_dir: Path, args: list[str]):
-        """Handle a push request: updates and packfile."""
+        """Handle ``push <ref> <old sha> <new sha>`` followed by a pack."""
+        async def refuse(reason: str) -> None:
+            await stream.write(f"error {reason}".encode("utf-8"))
+            await stream.flush()
+
         if len(args) < 3:
-            await stream.write(b"error invalid push arguments: missing ref, old_sha, or new_sha")
-            await stream.flush()
-            return
+            return await refuse("invalid push arguments: missing ref, old_sha, or new_sha")
+        ref, old_sha, new_sha = args[:3]
 
-        ref_name, old_sha, new_sha = args[0], args[1], args[2]
-        
-        # 1. Expect packfile header (may follow a flush from some clients)
-        next_pkt = await stream.read_pkt()
-        while next_pkt is None: # Consume flushes
-            next_pkt = await stream.read_pkt()
-
-        if not next_pkt or not next_pkt.startswith(b"packfile "):
-            await stream.write(b"error expected packfile header")
-            await stream.flush()
-            return
-            
+        header = await stream.read_pkt()
+        while header is None:  # some clients flush first
+            header = await stream.read_pkt()
+        if not header.startswith(b"packfile "):
+            return await refuse("expected packfile header")
         try:
-            pack_size = int(next_pkt[9:].decode("ascii"))
-        except (ValueError, UnicodeDecodeError):
-            await stream.write(b"error malformed packfile header")
-            await stream.flush()
-            return
-
+            pack_size = int(header[9:])
+        except ValueError:
+            return await refuse("malformed packfile header")
         if pack_size > self.MAX_PACK_SIZE:
-            await stream.write(b"error packfile too large (max 500MB)")
-            await stream.flush()
-            return
+            return await refuse("packfile too large (max 500MB)")
 
-        # 1. Stream pack data to temporary file
-        tmp_dir = dg_dir / "tmp"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=str(tmp_dir), delete=False) as tmp_pack:
-            tmp_pack_path = Path(tmp_pack.name)
+        with tempfile.TemporaryFile() as pack:
+            left = pack_size
+            while left > 0:
+                chunk = await asyncio.wait_for(stream.reader.read(min(left, 65536)), timeout=30.0)
+                if not chunk:
+                    raise asyncio.IncompleteReadError(b"", left)
+                pack.write(chunk)
+                left -= len(chunk)
+            pack.seek(0)
             try:
-                bytes_left = pack_size
-                chunk_size = 64 * 1024 # 64KB
-                while bytes_left > 0:
-                    to_read = min(bytes_left, chunk_size)
-                    chunk = await asyncio.wait_for(stream.reader.read(to_read), timeout=30.0)
-                    if not chunk:
-                        raise asyncio.IncompleteReadError(chunk, pack_size - bytes_left)
-                    tmp_pack.write(chunk)
-                    bytes_left -= len(chunk)
-                    await asyncio.sleep(0.01) # Yield to event loop
-                tmp_pack.flush()
-                tmp_pack.close()
-
-                # 2. Transactional Unpack and Update
-                from deep.storage.transaction import TransactionManager
-                with TransactionManager(dg_dir) as tm:
-                    tm.begin("remote_push")
-                    
-                    with tempfile.TemporaryDirectory(dir=str(dg_dir / "tmp")) as tmp_unpack_dir:
-                        tmp_path = Path(tmp_unpack_dir)
-                        tmp_objects = tmp_path / "objects"
-                        tmp_objects.mkdir()
-                        
-                        with open(tmp_pack_path, "rb") as f:
-                            # Run synchronous unpack in a separate thread
-                            await asyncio.to_thread(unpack, f, tmp_objects)
-                        
-                        # Validate the new tip exists in the pack we just received
-                        read_object(tmp_objects, new_sha)
-                        
-                        # 3. Atomically move objects to main store
-                        moved_count = 0
-                        for xx_dir in tmp_objects.iterdir():
-                            if not xx_dir.is_dir() or len(xx_dir.name) != 2:
-                                continue
-                            for yy_file in xx_dir.iterdir():
-                                sha = xx_dir.name + yy_file.name
-                                dest = dg_dir / "objects" / sha[:2] / sha[2:]
-                                if not dest.exists():
-                                    dest.parent.mkdir(parents=True, exist_ok=True)
-                                    shutil.move(str(yy_file), str(dest))
-                                    moved_count += 1
-                        
-                        # 4. Update branch
-                        branch_name = ref_name.rsplit("/", 1)[-1]
-                        await asyncio.to_thread(update_branch, dg_dir, branch_name, new_sha)
-                        
-                    tm.commit()
-                
-                # 5. Trigger CI/CD Pipeline (after commit)
-                try:
-                    from deep.core.pipeline import PipelineRunner
-                    import threading
-                    runner = PipelineRunner(dg_dir)
-                    pipeline_run = runner.create_run(new_sha)
-                    if pipeline_run.jobs:
-                        threading.Thread(target=runner.run_pipeline, args=(pipeline_run,), daemon=True).start()
-                        msg = f"ok push successful: {moved_count} objects moved. CI run {pipeline_run.run_id} started."
-                    else:
-                        msg = f"ok push successful: {moved_count} objects moved. (no CI config)"
-                    await stream.write(msg.encode("ascii"))
-                except Exception as ci_err:
-                    await stream.write(f"ok push successful: {moved_count} objects moved. (CI trigger failed)".encode("ascii"))
-            except Exception as e:
-                print(f"Deep Daemon: push error: {e}", file=sys.stderr)
-                await stream.write(f"error push failed: {e}".encode("ascii"))
-            finally:
-                if tmp_pack_path.exists():
-                    tmp_pack_path.unlink()
-        
+                count = await asyncio.to_thread(self._store_push, dg_dir, pack, ref, old_sha, new_sha)
+            except Exception as exc:
+                print(f"Deep Daemon: push refused: {exc}", file=sys.stderr)
+                return await refuse(f"push failed: {exc}")
+        await stream.write(f"ok push successful: {count} objects received.{self._start_pipeline(dg_dir, new_sha)}"
+                           .encode("utf-8"))
         await stream.flush()
 
+    @staticmethod
+    def _store_push(dg_dir: Path, pack, ref: str, old_sha: str, new_sha: str) -> int:
+        """Store the objects, check that nothing is missing, move the reference."""
+        objects_dir = dg_dir / "objects"
+        known = list(list_refs(dg_dir).values())
+        count = unpack(pack, objects_dir)
+        if new_sha != odb.NULL_SHA:
+            check_complete(objects_dir, [new_sha], known)
+        receive_ref(dg_dir, ref, old_sha, new_sha)
+        return count
+
+    @staticmethod
+    def _start_pipeline(dg_dir: Path, sha: str) -> str:
+        """Run the repository's own pipeline in the background, if it has one."""
+        from deep.core.pipeline import PipelineRunner
+        try:
+            runner = PipelineRunner(dg_dir)
+            run = runner.create_run(sha)
+        except Exception as exc:
+            print(f"Deep Daemon: pipeline not started: {exc}", file=sys.stderr)
+            return " Pipeline not started."
+        if not run.jobs:
+            return ""
+        threading.Thread(target=runner.run_pipeline, args=(run,), daemon=True).start()
+        return f" Pipeline run {run.run_id} started."
+
     async def handle_fetch(self, stream: AsyncPktLineStream, dg_dir: Path, args: list[str]):
-        """Handle a fetch request: send missing objects."""
+        """Handle ``fetch <sha>[,<sha>...] [options]``: send the missing objects."""
         if not args:
             await stream.write(b"error missing fetch sha")
             await stream.flush()
             return
+        sideband = AsyncSidebandStream(stream.reader, stream.writer) if "--sideband" in args else None
+        options = {name: value for name, value in zip(args[1:], args[2:]) if name.startswith("--")}
 
-        target_sha = args[0]
-        max_depth = None
-        filter_spec = None
-        
-        # Parse extra arguments
-        i = 1
-        while i < len(args):
-            if args[i] == "--depth" and i + 1 < len(args):
-                max_depth = int(args[i+1])
-                i += 2
-            elif args[i] == "--filter" and i + 1 < len(args):
-                filter_spec = args[i+1]
-                i += 2
+        def build() -> bytes:
+            objects_dir = dg_dir / "objects"
+            wants = [odb.check_sha(sha) for sha in args[0].split(",")]
+            depth, since = options.get("--depth"), options.get("--shallow-since")
+            spec = options.get("--filter")
+            if depth or since or spec:
+                shas = get_reachable_objects(objects_dir, wants, int(depth) if depth else None, spec,
+                                             int(since) if since else None)
             else:
-                i += 1
+                haves = options.get("--have", "").split(",")
+                shas = objects_to_send(objects_dir, wants, [sha for sha in haves if sha])
+            return create_pack(objects_dir, shas)
 
         try:
-            # We must send all reachable objects (commit, trees, blobs)
-            if "--sideband" in args:
-                sb_stream = AsyncSidebandStream(stream.reader, stream.writer)
-                await sb_stream.send_progress("Counting objects...")
-                shas = await asyncio.to_thread(get_reachable_objects, dg_dir / "objects", [target_sha], max_depth, filter_spec)
-                await sb_stream.send_progress(f"Found {len(shas)} objects. Compressing...")
-                pack_data = await asyncio.to_thread(create_pack, dg_dir / "objects", shas)
-                await sb_stream.send_progress("Sending packfile...")
-                await sb_stream.send_data(f"packfile {len(pack_data)}".encode("ascii"))
-                await sb_stream.send_data(pack_data)
+            if sideband:
+                await sideband.send_progress("Preparing objects...")
+            pack_data = await asyncio.to_thread(build)
+        except Exception as exc:
+            if sideband:
+                await sideband.send_error(f"fetch failed: {exc}")
             else:
-                shas = await asyncio.to_thread(get_reachable_objects, dg_dir / "objects", [target_sha], max_depth, filter_spec)
-                pack_data = await asyncio.to_thread(create_pack, dg_dir / "objects", shas)
-                await stream.write(f"packfile {len(pack_data)}".encode("ascii"))
-                stream.writer.write(pack_data)
-                await stream.writer.drain()
-        except Exception as e:
-            if "--sideband" in args:
-                sb_stream = AsyncSidebandStream(stream.reader, stream.writer)
-                await sb_stream.send_error(str(e))
-            else:
-                await stream.write(f"error fetch failed: {e}".encode("ascii"))
+                await stream.write(f"error fetch failed: {exc}".encode("utf-8"))
                 await stream.flush()
+            return
+        header = f"packfile {len(pack_data)}".encode("ascii")
+        if sideband:
+            await sideband.send_data(header)
+            for i in range(0, len(pack_data), 1 << 20):
+                await sideband.send_data(pack_data[i:i + (1 << 20)])
+        else:
+            await stream.write(header)
+            stream.writer.write(pack_data)
+            await stream.writer.drain()
 
     async def handle_ls_refs(self, stream: AsyncPktLineStream, dg_dir: Path, args: list[str]):
-        """List all refs in the repository."""
-        branches = list_branches(dg_dir)
-        if not branches:
-            # Fallback for empty repo with just HEAD
-            if (dg_dir / "refs" / "heads" / "main").exists():
-                branches = ["main"]
-        
-        for branch in branches:
-            sha = get_branch(dg_dir, branch)
-            if sha:
-                await stream.write(f"{sha} refs/heads/{branch}".encode("ascii"))
+        """List HEAD, branches and tags."""
+        for name, sha in list_refs(dg_dir).items():
+            await stream.write(f"{sha} {name}".encode("utf-8"))
         await stream.flush()
-
-
