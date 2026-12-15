@@ -1,5 +1,3 @@
-import pytest
-from pathlib import Path
 
 def test_merge_conflict_markers_and_abort(repo_factory):
     """Verify conflict markers and merge abort."""

@@ -1,11 +1,7 @@
-import os
-import shutil
 import pytest
-from pathlib import Path
-from deep.core.repository import init_repo,DEEP_DIR
+from deep.core.repository import init_repo
 from deep.storage.txlog import TransactionLog
-from deep.core.refs import resolve_head, update_branch
-from deep.storage.index import read_index
+from deep.core.refs import resolve_head
 from deep.cli.main import main
 from deep.core.errors import DeepCLIException
 

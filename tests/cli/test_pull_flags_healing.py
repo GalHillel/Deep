@@ -1,8 +1,5 @@
 import subprocess
 import pytest
-from pathlib import Path
-import os
-import shutil
 
 def run_deep(repo_dir, args):
     """Run a deep command and return the result."""
@@ -10,7 +7,7 @@ def run_deep(repo_dir, args):
         ["deep"] + args,
         cwd=repo_dir,
         capture_output=True,
-        text=True
+        text=True, encoding="utf-8"
     )
     return result
 
@@ -37,7 +34,7 @@ def test_pull_empty_ff(repo_pair):
     local_dir, remote_dir = repo_pair
     res = run_deep(local_dir, ["pull", "origin", "main"])
     assert res.returncode == 0
-    assert "Fast-forwarding" in res.stdout
+    assert "Checked out" in res.stdout
     assert (local_dir / "f1.txt").exists()
 
 def test_pull_merge(repo_pair):
@@ -59,7 +56,7 @@ def test_pull_merge(repo_pair):
     
     res = run_deep(local_dir, ["pull", "origin", "main"])
     assert res.returncode == 0
-    assert "Merging" in res.stdout
+    assert "merge made" in res.stdout
     
     # Verify merge commit
     res_log = run_deep(local_dir, ["log"])
@@ -84,7 +81,7 @@ def test_pull_rebase(repo_pair):
     
     res = run_deep(local_dir, ["pull", "--rebase", "origin", "main"])
     assert res.returncode == 0
-    assert "Rebasing" in res.stdout
+    assert "rebased" in res.stdout
     
     # Verify linear history (no merge commit)
     res_log = run_deep(local_dir, ["log"])

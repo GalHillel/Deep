@@ -11,24 +11,27 @@ The on-disk layout is designed for Deep consistency and performance.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from typing import Optional, Any, cast, Union, List, Dict
+from typing import TYPE_CHECKING, Dict, Optional, Union
 
-from deep.utils.utils import AtomicWriter # type: ignore
-
-from deep.core.constants import DEEP_DIR # type: ignore
-from deep.core.refs import ( # type: ignore
-    update_head,
+from deep.core.constants import DEEP_DIR
+from deep.core.refs import (
     get_branch,
-    list_branches,
-    get_tag,
-    list_tags,
     get_current_branch,
-    update_branch,
+    is_valid_sha,
+    list_branches,
+    resolve_commit,
     resolve_head,
     resolve_revision,
-    is_valid_sha,
+    update_branch,
+    update_head,
+    validate_ref_name,
 )
+from deep.utils.utils import AtomicWriter, DeepError
+
+if TYPE_CHECKING:
+    from deep.storage.transaction import TransactionManager
 
 
 def _get_dg_path(repo_root: Path) -> Path:
@@ -61,7 +64,6 @@ def init_repo(path: Union[str, Path] = ".", bare: bool = False) -> Path:
         (dg / "objects" / "vault").mkdir(parents=True, exist_ok=True)
 
     # Initialise configuration with format_version = 2
-    from deep.core.config import Config
     
     # config needs to look inside dg for bare repos, but Config takes repo_root
     # We will set config path explicitly if needed, but it seems Config uses repo_root / DEEP_DIR / "config"
@@ -117,196 +119,148 @@ def find_repo(start: Union[str, Path] | None = None) -> Path:
         current = parent
 
 
+def _simulate_crash(point: str, what: str) -> None:
+    """Stop like a crash would, for the recovery tests."""
+    if os.environ.get("DEEP_CRASH_TEST") == point:
+        raise BaseException(f"Deep: simulated crash {what}")
 
 
-def checkout(repo_root: Path, target: str, create_branch: bool = False, force: bool = False) -> None:
-    print(f"DEBUG: checkout({target}) starting")
-    from deep.core.locks import RepositoryLock # type: ignore
-    import os
-    from deep.core.status import compute_status # type: ignore
-    from deep.storage.index import DeepIndex, DeepIndexEntry, read_index_no_lock, write_index_no_lock # type: ignore
-    from deep.storage.objects import Commit, Tree, read_object # type: ignore
-    from deep.utils.utils import DeepError # type: ignore
+def switch_to_commit(repo_root: Path, tx: "TransactionManager", operation: str, target_sha: str, *,
+                     details: str = "", force: bool = False, head_value: str = "",
+                     new_branch: str = "", crash_point: str = "", save_orig_head: bool = True) -> None:
+    """Move files, index and reference to a commit as one transaction.
+
+    The current branch (or a detached HEAD) moves to ``target_sha``. For a
+    checkout pass ``head_value``, the new content of HEAD, and the branch
+    stays where it is. After a crash, the write-ahead log finishes the move.
+
+    Raises:
+        WorktreeConflictError: local work would be lost. Nothing was changed.
+    """
+    from deep.core.worktree import checkout_tree, commit_files, finish_interrupted_switch
+    from deep.storage.index import read_index_no_lock, write_index_no_lock
 
     dg_dir = repo_root / DEEP_DIR
     objects_dir = dg_dir / "objects"
-    
-    # 1. Acquire RepositoryLock
-    with RepositoryLock(dg_dir):
-        # 2. Validate
-        if target.endswith(".lock"):
-            raise ValueError(f"Invalid branch name: {target}")
+    branch = None if head_value else get_current_branch(dg_dir)
+    previous = resolve_head(dg_dir)
+    target_files = commit_files(objects_dir, target_sha)
+    index = read_index_no_lock(dg_dir)
 
-        if create_branch:
-            if get_branch(dg_dir, target):
-                raise DeepError(f"branch already exists: {target}")
-            commit_sha = resolve_head(dg_dir)
-            if not commit_sha:
-                # Empty repo: just switch HEAD to the new branch name
-                update_head(dg_dir, f"ref: refs/heads/{target}")
-                return
+    tx.begin(
+        operation=operation,
+        details=details,
+        target_object_id=target_sha,
+        branch_ref=f"refs/heads/{branch}" if branch else "HEAD",
+        previous_commit_sha=previous or "",
+        head_value=head_value,
+    )
+    _simulate_crash("CHECKOUT_BEFORE_WD_UPDATE", "before working directory update")
+    new_index = checkout_tree(repo_root, target_files, index, force=force)
+    try:
+        write_index_no_lock(dg_dir, new_index)
+        if crash_point:
+            _simulate_crash(crash_point, "before ref update")
+        if save_orig_head and previous and not head_value:
+            write_pseudo_ref(dg_dir, "ORIG_HEAD", previous)
+        if new_branch:
+            update_branch(dg_dir, new_branch, target_sha)
+        if branch:
+            update_branch(dg_dir, branch, target_sha)
         else:
-            # Resolve target — branch name, commit SHA, or revision.
-            commit_sha = resolve_revision(dg_dir, target)
-            if not commit_sha:
-                raise DeepError(f"'{target}' is not a branch or a valid commit SHA")
-            
-            if not is_valid_sha(commit_sha):
-                raise ValueError(f"Invalid ref content for branch '{target}'")
-
-        # Read the target commit.
-        commit_obj = read_object(objects_dir, commit_sha)
-        if not isinstance(commit_obj, Commit):
-            raise DeepError(f"{commit_sha} is not a commit")
-
-        # 3. Check for dirty working directory (Dirty State Invariant)
-        # Use no-lock read because we ALREADY hold RepositoryLock (index.lock)
-        current_index = read_index_no_lock(dg_dir)
-
-        if not force:
-            status = compute_status(repo_root, index=current_index)
-            if status.staged_new or status.staged_modified or status.staged_deleted:
-                raise DeepError("you have staged changes. Please commit or stash them before switching.")
-            
-            # Check for conflict between modified tracked files and target tree
-            from deep.core.git_compat import get_git_tracked_files, is_git_managed # type: ignore
-            git_tracked = get_git_tracked_files(repo_root)
-            
-            target_files = _get_tree_files(objects_dir, commit_obj.tree_sha)
-            
-            conflicts = []
-            for path in status.untracked:
-                if path in target_files:
-                    # Ignore if managed by Git
-                    if not is_git_managed(repo_root, path, git_tracked):
-                        conflicts.append(path)
-            
-            for path in status.modified:
-                p_str = cast(str, path)
-                if is_git_managed(repo_root, p_str, git_tracked):
-                    continue
-                # Any locally modified file that either 1) will be removed or 2) overwritten with a different target version
-                entry = current_index.entries.get(p_str, DeepIndexEntry(content_hash="", size=0, mtime_ns=0, path_hash=0))
-                if p_str not in target_files or target_files[p_str] != entry.content_hash:
-                    conflicts.append(p_str)
-
-            for path in status.deleted:
-                p_str = cast(str, path)
-                if is_git_managed(repo_root, p_str, git_tracked):
-                    continue
-                if p_str in target_files:
-                    conflicts.append(p_str)
-
-            if conflicts:
-                msg = "the following files would be overwritten or deleted by checkout:\n"
-                msg += "\n".join(f"  {c}" for c in cast(List[str], conflicts)[:10]) # type: ignore
-                if len(conflicts) > 10:
-                    msg += f"\n  ... and {len(conflicts) - 10} more"
-                raise DeepError(msg)
-
-        # 4. WAL-based Transactional Checkout (Crash Recovery)
-        from deep.storage.txlog import TransactionLog # type: ignore
-        txlog = TransactionLog(dg_dir)
-        previous_head = resolve_head(dg_dir)
-        
-        tx_id = txlog.begin(
-            operation="checkout",
-            details=f"checkout {target}",
-            target_object_id=commit_sha,
-            branch_ref="HEAD",
-            previous_commit_sha=previous_head or "",
-        )
-
-        try:
-            # Crash hook: before working directory update
-            if os.environ.get("DEEP_CRASH_TEST") == "CHECKOUT_BEFORE_WD_UPDATE":
-                raise BaseException("Deep: simulated crash before working directory update")
-
-            # 4. Update Working Directory
-            from deep.utils.sparse import load_sparse_patterns, matches_sparse_patterns
-            sparse_patterns = load_sparse_patterns(dg_dir)
-            
-            target_files = _get_tree_files(objects_dir, commit_obj.tree_sha)
-            
-            # Files to remove: currently tracked but not in target
-            to_remove = [p for p in current_index.entries if p not in target_files]
-            
-            # Also remove objects that are now out-of-pattern if they were present
-            for p in current_index.entries:
-                if p in target_files and not matches_sparse_patterns(p, sparse_patterns):
-                    to_remove.append(p)
-
-            for p in set(to_remove):
-                full = repo_root / cast(Any, p) # type: ignore
-                if full.exists():
-                    full.unlink()
-                    # Clean up empty parent directories
-                    parent = full.parent
-                    while parent != repo_root:
-                        try:
-                            parent.rmdir()
-                        except OSError:
-                            break
-                        parent = cast(Path, parent).parent # type: ignore
-
-            # Apply updates
-            import struct
-            import hashlib
-            new_index = DeepIndex()
-            for p, sha in cast(dict, target_files).items(): # type: ignore
-                is_match = matches_sparse_patterns(p, sparse_patterns)
-                p_hash_val = struct.unpack(">Q", hashlib.sha256(p.encode("utf-8")).digest()[:8])[0]
-                if is_match:
-                    full = repo_root / p
-                    full.parent.mkdir(parents=True, exist_ok=True)
-                    obj = read_object(objects_dir, sha)
-                    if hasattr(obj, "data"):
-                        full.write_bytes(obj.data)
-                    else:
-                        full.write_bytes(obj.serialize_content())
-                    stat = full.stat()
-                    new_index.entries[p] = DeepIndexEntry(content_hash=sha, size=stat.st_size, mtime_ns=stat.st_mtime_ns, path_hash=p_hash_val, flags=0)
-                else:
-                    # Skip worktree (bit 0 = 0x01)
-                    new_index.entries[p] = DeepIndexEntry(content_hash=sha, size=0, mtime_ns=0, path_hash=p_hash_val, flags=0x01)
-
-            # 5. Update DeepIndex
-            write_index_no_lock(dg_dir, new_index)
-
-            # 6. Atomic HEAD Ref update
-            if create_branch:
-                update_branch(dg_dir, target, commit_sha)
-                update_head(dg_dir, f"ref: refs/heads/{target}")
-            else:
-                # Check if target is a branch name
-                if get_branch(dg_dir, target):
-                    update_head(dg_dir, f"ref: refs/heads/{target}")
-                else:
-                    update_head(dg_dir, commit_sha)
-
-            # Crash hook: after HEAD update, before WAL commit
-            if os.environ.get("DEEP_CRASH_TEST") == "CHECKOUT_AFTER_HEAD_UPDATE":
-                raise BaseException("Deep: simulated crash after HEAD update")
-
-            txlog.commit(tx_id)
-        except Exception as e:
-            txlog.rollback(tx_id, str(e))
-            raise
+            update_head(dg_dir, head_value or target_sha)
+    except Exception:
+        # The transaction restores the index; the files must match it.
+        finish_interrupted_switch(repo_root, target_files, {
+            p: (e.mode, e.content_hash) for p, e in index.entries.items()})
+        raise
+    _simulate_crash("CHECKOUT_AFTER_HEAD_UPDATE", "after HEAD update")
+    tx.commit()
 
 
-def _get_tree_files(objects_dir: Path, tree_sha: str, prefix: str = "") -> dict[str, str]:
-    """Recursively collect all {rel_path: sha} from a tree."""
-    from deep.core.reconcile import sanitize_path # type: ignore
-    from deep.storage.objects import Tree, read_object # type: ignore
-    files = {}
-    tree = read_object(objects_dir, tree_sha)
-    if not isinstance(tree, Tree):
-        return {}
-    for entry in tree.entries:
-        safe_name, _ = sanitize_path(entry.name)
-        rel_path = f"{prefix}/{safe_name}" if prefix else safe_name
-        if entry.mode == "40000":
-            files.update(_get_tree_files(objects_dir, entry.sha, rel_path))
-        else:
-            files[rel_path] = entry.sha
-    return files
+def write_pseudo_ref(dg_dir: Path, name: str, sha: str) -> None:
+    """Write a file such as ORIG_HEAD or MERGE_HEAD."""
+    with AtomicWriter(dg_dir / name, mode="w") as aw:
+        aw.write(sha + "\n")
+
+
+def read_pseudo_ref(dg_dir: Path, name: str) -> Optional[str]:
+    """Object ID in a file such as MERGE_HEAD, or ``None``."""
+    try:
+        value = (dg_dir / name).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return value if is_valid_sha(value) else None
+
+
+def clear_merge_state(dg_dir: Path) -> None:
+    for name in ("MERGE_HEAD", "MERGE_MSG"):
+        (dg_dir / name).unlink(missing_ok=True)
+
+
+def require_nothing_staged(repo_root: Path) -> None:
+    from deep.core.worktree import commit_files, index_files
+    from deep.storage.index import read_index_no_lock
+
+    dg_dir = repo_root / DEEP_DIR
+    if read_pseudo_ref(dg_dir, "MERGE_HEAD"):
+        raise DeepError("you are in the middle of a merge. Commit it or run 'deep merge --abort' first.")
+    if index_files(read_index_no_lock(dg_dir)) != commit_files(dg_dir / "objects", resolve_head(dg_dir)):
+        raise DeepError("you have staged changes. Please commit or stash them before switching.")
+
+
+def checkout(repo_root: Path, target: str, create_branch: bool = False, force: bool = False,
+             tx: Optional["TransactionManager"] = None, start_point: Optional[str] = None) -> str:
+    """Switch to a branch or commit; returns a description of the new HEAD.
+
+    Local edits to files that are equal in both commits are kept. Without
+    ``force``, anything that would lose work is refused before it starts.
+    """
+    from deep.storage.transaction import TransactionManager
+
+    if tx is None:
+        with TransactionManager(repo_root / DEEP_DIR) as own:
+            return checkout(repo_root, target, create_branch, force, own, start_point)
+
+    dg_dir = repo_root / DEEP_DIR
+    if create_branch:
+        validate_ref_name(target)
+        if target in list_branches(dg_dir):
+            raise DeepError(f"branch already exists: {target}")
+        head = resolve_head(dg_dir)
+        start = resolve_commit(dg_dir, start_point) if start_point else head
+        if start != head:
+            if not force:
+                require_nothing_staged(repo_root)
+            switch_to_commit(repo_root, tx, "checkout", str(start), details=f"checkout -b {target}",
+                             force=force, head_value=f"ref: refs/heads/{target}", new_branch=target)
+            return f"switched to a new branch '{target}'"
+        tx.begin("checkout_new_branch", details=target)
+        if head:
+            update_branch(dg_dir, target, head)
+        update_head(dg_dir, f"ref: refs/heads/{target}")
+        tx.commit()
+        return f"switched to a new branch '{target}'"
+
+    is_branch = get_branch(dg_dir, target) is not None
+    if not is_branch and resolve_revision(dg_dir, target) is None:
+        raise DeepError(f"'{target}' is not a branch or a valid commit SHA")
+    commit_sha = get_branch(dg_dir, target) if is_branch else resolve_commit(dg_dir, target)
+
+    current = get_current_branch(dg_dir)
+    if is_branch and current == target and not force:
+        return f"already on '{target}'"
+    if not force:
+        require_nothing_staged(repo_root)
+
+    switch_to_commit(repo_root, tx, "checkout", str(commit_sha), details=f"checkout {target}",
+                     force=force, head_value=f"ref: refs/heads/{target}" if is_branch else str(commit_sha))
+    if force:
+        clear_merge_state(dg_dir)
+    return f"switched to branch '{target}'" if is_branch else f"HEAD is now at {str(commit_sha)[:7]} (detached)"
+
+
+def _get_tree_files(objects_dir: Path, tree_sha: str, prefix: str = "") -> Dict[str, str]:
+    """``{path: blob ID}`` for every file of a tree."""
+    from deep.core.worktree import flatten_tree
+    return {p: sha for p, (_, sha) in flatten_tree(objects_dir, tree_sha, prefix).items()}

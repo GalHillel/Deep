@@ -1,13 +1,14 @@
 """
 tests.test_p2p_collab
 ~~~~~~~~~~~~~~~~~~~~~
-Tests for Phase 54: Real-Time Multi-User Collaboration & P2P Tunnels.
+Peers find each other and verify signed presence messages.
 """
 
-import pytest
-import time
 import socket
-from pathlib import Path
+import struct
+import time
+
+import pytest
 from deep.core.repository import init_repo
 from deep.network.p2p import P2PEngine
 
@@ -21,7 +22,24 @@ def p2p_repos(tmp_path):
     return repo1, repo2
 
 
+def multicast_works():
+    """Some build machines and firewalls do not deliver multicast."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver, \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        receiver.settimeout(2)
+        try:
+            receiver.bind(("", 0))
+            receiver.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                struct.pack("4s4s", socket.inet_aton("239.255.255.250"), b"\0\0\0\0"))
+            sender.sendto(b"probe", ("239.255.255.250", receiver.getsockname()[1]))
+            return receiver.recv(16) == b"probe"
+        except OSError:
+            return False
+
+
 def test_p2p_presence_propagation(p2p_repos):
+    if not multicast_works():
+        pytest.skip("no multicast on this network")
     r1, r2 = p2p_repos
     e1 = P2PEngine(r1 / ".deep")
     e2 = P2PEngine(r2 / ".deep")
@@ -37,7 +55,7 @@ def test_p2p_presence_propagation(p2p_repos):
     # Copy keyring to r2 so it can verify r1's signatures
     import shutil
     (r2 / ".deep" / "keys").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(r1 / ".deep" / "keys" / "keyring.enc", r2 / ".deep" / "keys" / "keyring.enc")
+    shutil.copy2(r1 / ".deep" / "keys" / "keyring.json", r2 / ".deep" / "keys" / "keyring.json")
     
     um2 = UserManager(r2 / ".deep")
     um2.add_user("user2", "key2", "user2@deep.local")
@@ -70,43 +88,3 @@ def test_p2p_presence_propagation(p2p_repos):
     finally:
         e1.stop()
         e2.stop()
-
-
-def test_p2p_tunnel_simulation(p2p_repos):
-    r1, r2 = p2p_repos
-    # repo1 has an object
-    (r1 / "data.txt").write_text("secret data")
-    from deep.commands.add_cmd import run as run_add
-    from deep.commands.commit_cmd import run as run_commit
-    
-    import os
-    old_cwd = os.getcwd()
-    os.chdir(r1)
-    class Args: pass
-    add_args = Args(); add_args.files = ["data.txt"]
-    run_add(add_args)
-    commit_args = Args(); commit_args.message = "add data"; commit_args.sign = False
-    run_commit(commit_args)
-    
-    from deep.core.refs import resolve_head
-    head_sha = resolve_head(r1 / ".deep")
-    os.chdir(old_cwd)
-    
-    e1 = P2PEngine(r1 / ".deep")
-    e2 = P2PEngine(r2 / ".deep")
-    
-    # Manually add e1 to e2's peers to avoid waiting for beacon
-    from deep.network.p2p import PeerNode
-    e2.peers[e1.node_id] = PeerNode(
-        node_id=e1.node_id,
-        host="127.0.0.1",
-        port=0,
-        last_seen=time.time(),
-        branches={},
-        repo_name="repo1"
-    )
-    
-    # Request data via tunnel from e2 to e1
-    data = e2.request_tunnel_data(e1.node_id, head_sha)
-    assert data is not None
-    assert b"author" in data # It's a commit object

@@ -9,7 +9,7 @@ Each packet is prefixed by a 4-byte hex length (including the 4 bytes).
 
 from __future__ import annotations
 
-import io
+import asyncio
 from typing import BinaryIO, Optional
 
 

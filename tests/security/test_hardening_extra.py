@@ -9,23 +9,17 @@ Extra hardening tests for Phase 13:
 
 from pathlib import Path
 import pytest
-from deep.core.refs import update_branch, _validate_ref_name
+from deep.core.refs import update_branch, validate_ref_name
 from deep.commands import init_cmd, add_cmd, commit_cmd, merge_cmd
 from argparse import Namespace
 from deep.core.repository import DEEP_DIR
 
-def test_invalid_ref_names():
-    """Verify that invalid branch names are rejected."""
-    with pytest.raises(ValueError, match="cannot contain '..'"):
-        _validate_ref_name("feat/../escape")
-    with pytest.raises(ValueError, match="cannot start with '/'"):
-        _validate_ref_name("/leading_slash")
-    with pytest.raises(ValueError, match="cannot end with '/'"):
-        _validate_ref_name("trailing_slash/")
-    with pytest.raises(ValueError, match="cannot end with '.lock'"):
-        _validate_ref_name("mybranch.lock")
-    with pytest.raises(ValueError, match="contains invalid characters"):
-        _validate_ref_name("branch:name") # ':' is invalid
+@pytest.mark.parametrize("name", ["feat/../escape", "/leading_slash", "trailing_slash/", "mybranch.lock",
+                                  "branch:name", "a b", "", "x~1", "x^", "-x", "a//b", "a/.b"])
+def test_invalid_ref_names(name):
+    with pytest.raises(ValueError):
+        validate_ref_name(name)
+
 
 def test_merge_conflict_detection(tmp_path: Path, monkeypatch):
     """Verify that conflicting changes are detected and merge is aborted."""
@@ -83,7 +77,7 @@ def test_missing_pack_index_resilience(tmp_path: Path, monkeypatch):
     from deep.core.refs import resolve_head
     sha = resolve_head(dg_dir)
     # Grab all objects related to this commit
-    from deep.storage.objects import read_object, Commit, Tree
+    from deep.storage.objects import read_object
     commit = read_object(dg_dir / "objects", sha)
     shas = [sha, commit.tree_sha]
     
@@ -96,15 +90,9 @@ def test_missing_pack_index_resilience(tmp_path: Path, monkeypatch):
     assert pack_path.exists()
     assert idx_path.exists()
     
-    # Scenario A: Missing Index
-    idx_path.unlink()
-    
-    from deep.storage.pack import PackReader
-    reader = PackReader(dg_dir)
-    # Should not find the object in packs anymore, but shouldn't crash
-    assert reader.get_object(sha) is None
-    
-    # Scenario B: Corrupt Index (wrong signature)
-    idx_path.write_bytes(b"WRONG_SIG" + b"0" * 100)
-    reader = PackReader(dg_dir) # reload
-    assert reader.get_object(sha) is None
+    # Without a usable index the pack is skipped, and the loose copies are still found
+    for damaged in (None, b"WRONG_SIG" + b"0" * 100):
+        idx_path.unlink(missing_ok=True)
+        if damaged:
+            idx_path.write_bytes(damaged)
+        assert read_object(dg_dir / "objects", sha).tree_sha == commit.tree_sha

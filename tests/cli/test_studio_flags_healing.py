@@ -1,6 +1,5 @@
 import pytest
-from unittest.mock import patch, MagicMock
-from pathlib import Path
+from unittest.mock import patch
 from deep.cli.main import main
 from deep.core.repository import init_repo
 from deep.core.errors import DeepCLIException
@@ -12,7 +11,7 @@ def test_studio_help(capsys):
     assert cm.value.code == 0
     
     out, _ = capsys.readouterr()
-    assert "Launch an interactive, browser-based platform" in out
+    assert "Open a local web page" in out
     assert "--port" in out
 
 @patch("deep.web.dashboard.start_dashboard")

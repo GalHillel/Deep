@@ -1,92 +1,65 @@
 """
 deep.commands.tag_cmd
-~~~~~~~~~~~~~~~~~~~~~~~~~
-``deep tag`` command implementation.
+~~~~~~~~~~~~~~~~~~~~~
+``deep tag``: list, create and delete tags.
 """
 
 from __future__ import annotations
-from deep.core.errors import DeepCLIException
 
 import sys
-import time
-from pathlib import Path
 
-from deep.core.config import Config
-from deep.storage.objects import Tag
-from deep.core.refs import create_tag, delete_tag, list_tags, resolve_head
 from deep.core.constants import DEEP_DIR
+from deep.core.errors import DeepCLIException
+from deep.core.identity import author_string, commit_time
+from deep.core.refs import create_tag, delete_tag, get_tag, list_tags, resolve_revision
 from deep.core.repository import find_repo
+from deep.storage.objects import Tag, read_object
 
 
-def run(args) -> None:  # type: ignore[no-untyped-def]
+def run(args) -> None:
     """Execute the ``tag`` command."""
     try:
         repo_root = find_repo()
     except FileNotFoundError as exc:
         print(f"Deep: error: {exc}", file=sys.stderr)
         raise DeepCLIException(1)
-
     dg_dir = repo_root / DEEP_DIR
     objects_dir = dg_dir / "objects"
+    name = args.name
 
-    # 1. Handle Delete
     if getattr(args, "delete", False):
-        if not args.name:
+        if not name:
             print("Deep: error: tag name required for deletion", file=sys.stderr)
             raise DeepCLIException(1)
         try:
-            delete_tag(dg_dir, args.name)
-            print(f"Deleted tag '{args.name}'")
+            delete_tag(dg_dir, name)
         except (FileNotFoundError, ValueError) as e:
             print(f"Deep: error: {e}", file=sys.stderr)
             raise DeepCLIException(1)
+        print(f"Deleted tag '{name}'")
         return
 
-    # 2. Handle List (no name provided)
-    if not args.name:
-        for t in list_tags(dg_dir):
-            print(t)
+    if not name:
+        for tag in list_tags(dg_dir):
+            print(tag)
         return
 
-    # 3. Handle Create (requires Name)
-    tag_name = args.name
-
-    # Find target commit
-    target_sha = resolve_head(dg_dir)
-    if not target_sha:
-        print("Deep: error: no commits to tag", file=sys.stderr)
+    target = getattr(args, "target", None) or "HEAD"
+    sha = resolve_revision(dg_dir, target)
+    if not sha:
+        reason = "no commits to tag" if target == "HEAD" else f"'{target}' is not a known revision"
+        print(f"Deep: error: {reason}", file=sys.stderr)
         raise DeepCLIException(1)
 
-    is_annotated = getattr(args, "annotate", False) or (args.message is not None)
-
-    if is_annotated:
-        # Annotated tag
-        config = Config(repo_root)
-        author_name = config.get("user.name", "Deep User")
-        author_email = config.get("user.email", "user@deep")
-        tagger_str = f"{author_name} <{author_email}>"
-        
-        message = args.message if args.message else f"Annotated tag {tag_name}"
-
-        tag_obj = Tag(
-            target_sha=target_sha,
-            target_type="commit",
-            tag_name=tag_name,
-            tagger=tagger_str,
-            message=message,
-            timestamp=int(time.time()),
-        )
-        # We need to write the tag object and point the ref to it
-        tag_sha = tag_obj.write(objects_dir)
-        try:
-            create_tag(dg_dir, tag_name, tag_sha)
-        except (FileExistsError, ValueError) as e:
-            print(f"Deep: error: {e}", file=sys.stderr)
-            raise DeepCLIException(1)
-    else:
-        # Lightweight tag
-        try:
-            create_tag(dg_dir, tag_name, target_sha)
-        except (FileExistsError, ValueError) as e:
-            print(f"Deep: error: {e}", file=sys.stderr)
-            raise DeepCLIException(1)
+    try:
+        if get_tag(dg_dir, name):
+            raise FileExistsError(f"Tag '{name}' already exists")
+        if getattr(args, "annotate", False) or args.message is not None:
+            timestamp, timezone = commit_time()
+            sha = Tag(target_sha=sha, target_type=read_object(objects_dir, sha).OBJ_TYPE, tag_name=name,
+                      tagger=author_string(repo_root, warn=True), message=args.message or f"Annotated tag {name}",
+                      timestamp=timestamp, timezone=timezone).write(objects_dir)
+        create_tag(dg_dir, name, sha)
+    except (FileExistsError, ValueError) as e:
+        print(f"Deep: error: {e}", file=sys.stderr)
+        raise DeepCLIException(1)

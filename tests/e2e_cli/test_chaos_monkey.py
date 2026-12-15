@@ -1,8 +1,5 @@
 import random
-import time
-import pytest
 import threading
-from pathlib import Path
 
 def test_random_chaos_mutation(repo_factory):
     """Perform a random sequence of operations under isolation."""

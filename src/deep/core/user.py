@@ -7,10 +7,14 @@ Stores users as JSON objects in the server metadata.
 
 from __future__ import annotations
 
+import hmac
 import json
+import secrets
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Dict, List, Optional
+
+from deep.utils.utils import AtomicWriter
 
 @dataclass
 class User:
@@ -25,32 +29,25 @@ class UserManager:
     def __init__(self, dg_dir: Path):
         self.dg_dir = dg_dir
         self.users_file = dg_dir / "users.json"
-        self._ensure_storage()
-
-    def _ensure_storage(self):
-        if not self.users_file.exists():
-            self.users_file.parent.mkdir(parents=True, exist_ok=True)
-            self.users_file.write_text("{}")
 
     def _load_users(self) -> Dict[str, dict]:
         try:
-            return json.loads(self.users_file.read_text())
-        except Exception:
+            return json.loads(self.users_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return {}
 
     def _save_users(self, users: Dict[str, dict]):
-        self.users_file.write_text(json.dumps(users, indent=2))
+        with AtomicWriter(self.users_file, mode="w") as aw:
+            aw.write(json.dumps(users, indent=2))
 
-    def add_user(self, username: str, public_key: str, email: str) -> User:
+    def add_user(self, username: str, public_key: str = "", email: str = "") -> User:
         users = self._load_users()
         if username in users:
             raise ValueError(f"User '{username}' already exists.")
         
-        # Generate simple token for demo purposes (Phase 2 token auth)
-        import secrets
         token = secrets.token_hex(16)
         
-        user = User(username=username, public_key=public_key, email=email, token=token)
+        user = User(username=username, public_key=public_key or "", email=email or "", token=token)
         users[username] = asdict(user)
         self._save_users(users)
         return user
@@ -74,6 +71,6 @@ class UserManager:
 
     def authenticate_token(self, token: str) -> Optional[User]:
         for user in self.list_users():
-            if user.token == token:
+            if user.token and hmac.compare_digest(user.token.encode(), token.encode()):
                 return user
         return None

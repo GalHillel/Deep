@@ -1,6 +1,6 @@
 """Tests for security and compliance (Phase 47)."""
 from pathlib import Path
-import subprocess, sys, os, json
+import subprocess, sys, os
 import pytest
 
 from deep.core.repository import DEEP_DIR
@@ -41,21 +41,7 @@ def test_audit_log_cli(compliance_repo):
     
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "audit"],
-        cwd=repo, env=env, capture_output=True, text=True, check=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", check=True
     )
     assert "TIMESTAMP" in result.stdout
     assert "commit" in result.stdout
-
-
-def test_rbac_check(compliance_repo):
-    from deep.core.auth import AuthManager
-    repo, env = compliance_repo
-    dg_dir = repo / DEEP_DIR
-    
-    auth = AuthManager(dg_dir)
-    auth.add_user("admin_user", "admin")
-    auth.add_user("read_user", "read")
-    
-    assert auth.check_permission("admin_user", "push") is True
-    assert auth.check_permission("read_user", "push") is False
-    assert auth.check_permission("read_user", "read") is True

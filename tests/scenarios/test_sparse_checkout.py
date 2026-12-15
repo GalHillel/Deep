@@ -1,11 +1,9 @@
 import unittest
-import os
 import shutil
 import tempfile
 from pathlib import Path
 from deep.core.repository import init_repo, checkout
 from deep.storage.objects import Blob, write_object
-from deep.storage.index import DeepIndex, DeepIndexEntry, write_index
 from deep.core.status import compute_status
 
 class TestSparseCheckout(unittest.TestCase):
@@ -28,10 +26,9 @@ class TestSparseCheckout(unittest.TestCase):
         sha_docs = write_object(self.objects_dir, Blob(data=b"read me"))
         
         from deep.storage.objects import Tree, TreeEntry, Commit
-        tree = Tree(entries=[
-            TreeEntry(mode="100644", name="src/main.py", sha=sha_main),
-            TreeEntry(mode="100644", name="docs/readme.md", sha=sha_docs),
-        ])
+        src = write_object(self.objects_dir, Tree(entries=[TreeEntry(mode="100644", name="main.py", sha=sha_main)]))
+        docs = write_object(self.objects_dir, Tree(entries=[TreeEntry(mode="100644", name="readme.md", sha=sha_docs)]))
+        tree = Tree(entries=[TreeEntry(mode="40000", name="docs", sha=docs), TreeEntry(mode="40000", name="src", sha=src)])
         tree_sha = write_object(self.objects_dir, tree)
         
         commit = Commit(tree_sha=tree_sha, parent_shas=[], author="Test", timestamp=1234567890, message="Initial")
@@ -51,10 +48,7 @@ class TestSparseCheckout(unittest.TestCase):
         
         # 5. Verify status
         status = compute_status(self.repo_path)
-        # NOTE: System currently does not persist skip-worktree flags,
-        # so filtered files appear as deleted.
-        self.assertIn("docs/readme.md", status.deleted)
-        self.assertEqual(len([f for f in status.deleted if f != "docs/readme.md"]), 0)
+        self.assertEqual(status.deleted, [])  # left out, not deleted
         self.assertEqual(len(status.modified), 0)
         self.assertEqual(len(status.staged_new), 0)
         

@@ -1,9 +1,6 @@
-import os
-import zlib
 import time
 import multiprocessing
 import pytest
-from pathlib import Path
 from deep.storage.objects import Blob, read_object, CorruptObjectError
 from deep.utils.utils import hash_bytes
 
@@ -97,9 +94,10 @@ def test_blob_crash_mid_write(tmp_repo):
     p.terminate()
     p.join()
     
-    # The final object path must NOT exist
+    # A fast machine may have finished; then the object must be complete.
     expected_path = objects_dir / expected_sha[0:2] / expected_sha[2:4] / expected_sha[4:40]
-    assert not expected_path.exists(), "Corrupt/partial blob should not exist at final path after crash"
+    if expected_path.exists():
+        assert read_object(objects_dir, expected_sha).data == massive_data
     
     # Important: The global leak detector in conftest.py will catch any leaked .tmp files.
 

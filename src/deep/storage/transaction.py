@@ -8,13 +8,11 @@ Atomic transaction manager for repository operations.
 from __future__ import annotations
 import os
 import time
-import logging
 from pathlib import Path
-from typing import Optional, List, Any, Tuple
+from typing import Optional, List, Any
 
 from deep.storage.txlog import TransactionLog
-from deep.storage.cache import CacheManager
-from deep.core.locks import RepositoryLock, BranchLock, IndexLock, BaseLock
+from deep.core.locks import RepositoryLock, BranchLock, IndexLock
 from deep.core.errors import TransactionError, LockError
 from deep.utils.logger import get_logger
 
@@ -57,6 +55,7 @@ class TransactionManager:
                 # After acquiring the repo lock, it's safe to handle any crash recovery
                 from deep.storage.recovery import recover_stale_index_backups
                 recover_stale_index_backups(self.dg_dir)
+                self.txlog.recover()
             
             if self.branch_name:
                 branch_lock = BranchLock(self.dg_dir, self.branch_name, timeout=self.timeout)
@@ -77,7 +76,7 @@ class TransactionManager:
 
     def begin(self, operation: str, details: str = "", 
               target_object_id: str = "", branch_ref: str = "", 
-              previous_commit_sha: str = ""):
+              previous_commit_sha: str = "", head_value: str = ""):
         """Initialize the WAL log entry and create pre-transaction backups."""
         if self._tx_id:
             raise TransactionError("Transaction already begun")
@@ -86,7 +85,9 @@ class TransactionManager:
             # Create pre-transaction backup of critical files (Undo-Log pattern)
             index_path = self.dg_dir / "index"
             self._index_existed_at_start = index_path.exists()
-            rand = f"{int(time.time())}_{os.getpid()}"
+            # Recovery needs the ID to tell whether the transaction ended.
+            tx_id = self.txlog.new_id(operation)
+            rand = f"{int(time.time())}_{os.getpid()}_{tx_id}"
             if self._index_existed_at_start:
                 self._backup_path = self.dg_dir / f"index.backup_tx_{rand}"
                 import shutil
@@ -110,7 +111,9 @@ class TransactionManager:
                 details=details,
                 target_object_id=target_object_id,
                 branch_ref=branch_ref,
-                previous_commit_sha=previous_commit_sha
+                previous_commit_sha=previous_commit_sha,
+                head_value=head_value,
+                tx_id=tx_id,
             )
             logger.debug(f"Transaction begun: {self._tx_id} ({operation})")
         except Exception as e:
@@ -127,19 +130,7 @@ class TransactionManager:
             raise TransactionError("No transaction in progress")
         
         try:
-            # Ensure index is durable before removing backup
-            from deep.storage.index import read_index, write_index
-            index = read_index(self.dg_dir)
-            write_index(self.dg_dir, index) # This performs fsync & replace
-            
-            # Phase 16.6: Transactional Cache Invalidation (Disk)
-            # Must occur BEFORE WAL commit to ensure consistency on crash.
-            try:
-                CacheManager(self.dg_dir).invalidate_all()
-            except Exception as e:
-                logger.warning(f"Disk cache invalidation failed: {e}")
-            
-            # Phase 16.6: RAM Cache Invalidation (LRU)
+            # Invalidate caches in memory.
             # Critical for preventing stale reads in long-running processes (Web Dashboard).
             from deep.storage.objects import read_object
             try:
@@ -147,9 +138,12 @@ class TransactionManager:
             except Exception as e:
                 logger.warning(f"RAM cache clear failed: {e}")
 
-            self.txlog.commit(self._tx_id)
-            logger.debug(f"Transaction committed: {self._tx_id}")
-            self._tx_id = None
+            # Everything is in place. If writing the record fails, the next
+            # command finishes the transaction; undoing it here would leave
+            # the old index next to the new branch.
+            tx_id, self._tx_id = self._tx_id, None
+            self.txlog.commit(tx_id)
+            logger.debug(f"Transaction committed: {tx_id}")
             
             # Remove backup on success
             if self._backup_path and self._backup_path.exists():
@@ -166,7 +160,7 @@ class TransactionManager:
             if os.environ.get("DEEP_CRASH_TEST"):
                 logger.warning(f"Simulated crash detected, leaving transaction {self._tx_id} incomplete for recovery.")
             else:
-                logger.warning(f"Aborting incomplete transaction: {self._tx_id}")
+                logger.debug(f"Aborting incomplete transaction: {self._tx_id}")
                 try:
                     try:
                         self.txlog.rollback(self._tx_id, str(exc_val) if exc_val else "Success/Manual exit without commit")
@@ -200,11 +194,6 @@ class TransactionManager:
                 try:
                     os.remove(index_path)
                 except OSError: pass
-
-    def _recover_stale_backups(self):
-        """Deprecated: Use recovery.recover_stale_index_backups instead."""
-        from deep.storage.recovery import recover_stale_index_backups
-        recover_stale_index_backups(self.dg_dir)
 
     def _cleanup_locks(self):
         # Release locks in reverse order

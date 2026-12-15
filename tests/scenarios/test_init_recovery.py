@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from deep.core.repository import DEEP_DIR, init_repo
+from deep.core.repository import init_repo
 from deep.core.status import compute_status
 from deep.storage.index import read_index
 

@@ -13,13 +13,10 @@ import subprocess
 import socket
 import pytest
 from pathlib import Path
-from multiprocessing import Process
 
-import pytest
 
 from deep.cli.main import main
 from deep.core.repository import DEEP_DIR
-from deep.core.refs import resolve_head
 from deep.core.config import Config
 
 def get_free_port():
@@ -30,7 +27,7 @@ def get_free_port():
 def run_deep(*args, cwd=None, env=None):
     import sys
     cmd = [sys.executable, "-m", "deep.cli.main"] + list(args)
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env or os.environ.copy())
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", env=env or os.environ.copy())
         
 def run_daemon(repo_path, port):
     os.chdir(repo_path)
@@ -50,7 +47,6 @@ def remote_repo(tmp_path: Path) -> Path:
     # Setup Authorization for tests
     from deep.core.user import UserManager
     from deep.core.access import AccessManager
-    from deep.core.repository import DEEP_DIR
     dg_dir = remote_dir / DEEP_DIR
     um = UserManager(dg_dir)
     um.add_user("anonymous", "test-key", "anon@example.com")

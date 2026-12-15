@@ -4,8 +4,8 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from deep.core.repository import init_repo,DEEP_DIR
-from deep.commands import add_cmd, commit_cmd, branch_cmd, status_cmd, log_cmd, diff_cmd
+from deep.core.repository import init_repo
+from deep.commands import add_cmd, commit_cmd, branch_cmd, status_cmd, log_cmd
 
 class SafeArgs:
     def __init__(self, **kwargs):

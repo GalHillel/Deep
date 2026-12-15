@@ -1,8 +1,5 @@
 import subprocess
-import os
-import shutil
 import pytest
-from pathlib import Path
 
 @pytest.fixture
 def clean_repo(tmp_path):
@@ -31,7 +28,7 @@ def test_stash_save_message_list(clean_repo):
     assert not f1.exists()
     
     # Check list
-    res = subprocess.run(["deep", "stash", "list"], cwd=str(clean_repo), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "stash", "list"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8", check=True)
     assert "stash@{0}: My Work" in res.stdout
 
 def test_stash_apply(clean_repo):
@@ -47,7 +44,7 @@ def test_stash_apply(clean_repo):
     assert (clean_repo / "f2.txt").read_text() == "data"
     
     # Check list (still exists)
-    res = subprocess.run(["deep", "stash", "list"], cwd=str(clean_repo), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "stash", "list"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8", check=True)
     assert "stash@{0}" in res.stdout
 
 def test_stash_pop(clean_repo):
@@ -63,7 +60,7 @@ def test_stash_pop(clean_repo):
     assert (clean_repo / "f2.txt").read_text() == "data"
     
     # Check list (empty)
-    res = subprocess.run(["deep", "stash", "list"], cwd=str(clean_repo), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "stash", "list"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8", check=True)
     assert "stash@{0}" not in res.stdout
 
 def test_stash_clear(clean_repo):
@@ -76,14 +73,14 @@ def test_stash_clear(clean_repo):
     subprocess.run(["deep", "stash", "save"], cwd=str(clean_repo), check=True)
     
     # Check list has 2
-    res = subprocess.run(["deep", "stash", "list"], cwd=str(clean_repo), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "stash", "list"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8", check=True)
     assert "stash@{1}" in res.stdout
     
     # Clear
     subprocess.run(["deep", "stash", "clear"], cwd=str(clean_repo), check=True)
     
     # Check list (empty)
-    res = subprocess.run(["deep", "stash", "list"], cwd=str(clean_repo), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "stash", "list"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8", check=True)
     assert res.stdout.strip() == ""
 
 def test_stash_drop(clean_repo):
@@ -103,6 +100,6 @@ def test_stash_drop(clean_repo):
     subprocess.run(["deep", "stash", "drop", "stash@{0}"], cwd=str(clean_repo), check=True)
     
     # Remaining should be stash 0
-    res = subprocess.run(["deep", "stash", "list"], cwd=str(clean_repo), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "stash", "list"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8", check=True)
     assert "stash 0" in res.stdout
     assert "stash 1" not in res.stdout

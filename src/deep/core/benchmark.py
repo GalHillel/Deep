@@ -1,112 +1,76 @@
 """
 deep.core.benchmark
-~~~~~~~~~~~~~~~~~~~~~~~~
-Massive-scale performance benchmarking engine for Deep.
-Tests limits of Indexing, Object Storage, and DAG traversal.
+~~~~~~~~~~~~~~~~~~~
+Times everyday commands on a generated repository.
+
+Deep, and Git when it is compared, run as separate processes, so the numbers
+include starting the program. That is what a user waits for.
 """
 
 from __future__ import annotations
 
 import os
+import random
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, Any, List, Tuple
+from typing import Dict, List
 
-from deep.storage.objects import Blob, Commit, Tree, TreeEntry, write_object
-from deep.storage.index import add_multiple_to_index, read_index, DeepIndex
-from deep.core.repository import init_repo, DEEP_DIR
-from deep.core.status import compute_status
-from deep.core.refs import log_history, update_head, resolve_head
+from deep.core import runtime_guard
 
 
-def run_benchmarks(verbose: bool = False, compare_git: bool = False) -> Dict[str, Any]:
-    """Run a suite of massive-scale project benchmarks and return results."""
-    results: Dict[str, Any] = {}
-    
-    # 1. Setup Temporary Massive Project
-    temp_repo_root = Path(tempfile.mkdtemp(prefix="deep_bench_massive_"))
+def _write_files(root: Path, count: int) -> None:
+    """Text files of about 1 KB, 100 to a directory, the same every time."""
+    rng = random.Random(0)
+    for i in range(count):
+        path = root / f"dir{i // 100:03}" / f"file{i:05}.txt"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("".join(f"{rng.getrandbits(128):032x}\n" for _ in range(30)), encoding="ascii")
+
+
+def _measure(tool: List[str], root: Path, files: int, commits: int) -> Dict[str, float]:
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Bench", "GIT_AUTHOR_EMAIL": "bench@localhost",
+           "GIT_COMMITTER_NAME": "Bench", "GIT_COMMITTER_EMAIL": "bench@localhost"}
+    times: Dict[str, float] = {}
+
+    def run(label: str, *args: str) -> None:
+        start = time.perf_counter()
+        subprocess.run([*tool, *args], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE)
+        times[label] = times.get(label, 0.0) + time.perf_counter() - start
+
+    root.mkdir()
+    _write_files(root, files)
+    run("init", "init")
+    run(f"add {files} files", "add", ".")
+    run(f"commit {files} files", "commit", "-m", "all files")
+    run("status, nothing changed", "status")
+    changed = root / "dir000" / "file00000.txt"
+    for i in range(commits):
+        with changed.open("a", encoding="ascii") as f:
+            f.write(f"line {i}\n")
+        run(f"{commits} small commits (add + commit)", "add", "dir000/file00000.txt")
+        run(f"{commits} small commits (add + commit)", "commit", "-m", f"change {i}")
+    run("log", "log")
+    run("diff of one commit", "show", "HEAD")
+    run("create and switch branch", "checkout", "-b", "topic")
+    return times
+
+
+def run_benchmark(files: int = 1000, commits: int = 20, compare_git: bool = False) -> Dict[str, Dict[str, float]]:
+    """Seconds per step, for ``deep`` and optionally ``git``."""
+    tools = {"deep": [sys.executable, "-m", "deep"]}
+    if compare_git:
+        git = shutil.which("git")
+        if git is None:
+            raise FileNotFoundError("git is not installed, so there is nothing to compare with")
+        tools["git"] = [git]
+        runtime_guard.deactivate()  # asked for: git is only measured
+    directory = tempfile.mkdtemp(prefix="deep-benchmark-")
     try:
-        init_repo(temp_repo_root)
-        dg_dir = temp_repo_root / DEEP_DIR
-        objects_dir = dg_dir / "objects"
-        
-        # --- TEST 1: Massive Indexing (10,000 files) ---
-        file_count = 10000
-        # Programmatically create files on disk
-        start_io = time.perf_counter()
-        entries: List[Tuple[str, str, int, int]] = []
-        for i in range(file_count):
-            rel_path = f"file_{i}.txt"
-            f_path = temp_repo_root / rel_path
-            content = f"content for file {i}\n".encode()
-            f_path.write_bytes(content)
-            
-            # Prepare index entry info
-            stat = f_path.stat()
-            # Fast hashing for benchmark (mimic Deep behavior)
-            b = Blob(data=content)
-            sha = b.sha
-            entries.append((rel_path, sha, stat.st_size, stat.st_mtime_ns))
-        end_io = time.perf_counter()
-        results["worktree_create_10k_time"] = end_io - start_io
-
-        # Measure Indexing Add
-        start_idx = time.perf_counter()
-        add_multiple_to_index(dg_dir, entries)
-        end_idx = time.perf_counter()
-        results["index_add_10k_time"] = end_idx - start_idx
-        results["index_add_10k_throughput"] = file_count / (end_idx - start_idx)
-
-        # --- TEST 2: Massive Tree Commit (10,000 entries) ---
-        start_commit = time.perf_counter()
-        tree_entries = []
-        for rel_path, sha, _, _ in entries:
-            tree_entries.append(TreeEntry(mode="100644", name=rel_path, sha=sha))
-        
-        tree = Tree(entries=tree_entries)
-        tree_sha = tree.write(objects_dir)
-        
-        commit = Commit(tree_sha=tree_sha, message="Benchmark massive commit", author="Bench <bench@deep>")
-        commit_sha = commit.write(objects_dir)
-        update_head(dg_dir, commit_sha)
-        end_commit = time.perf_counter()
-        
-        results["commit_10k_tree_time"] = end_commit - start_commit
-        results["commit_10k_throughput"] = file_count / (end_commit - start_commit)
-
-        # --- TEST 3: Status Scan Time ---
-        # Modify exactly one file to trigger hash check vs MTIME
-        mod_path = temp_repo_root / "file_5000.txt"
-        mod_path.write_bytes(b"MODIFIED CONTENT\n")
-        
-        start_status = time.perf_counter()
-        # compute_status handles the 10k index vs 10k worktree comparison
-        status = compute_status(temp_repo_root)
-        end_status = time.perf_counter()
-        
-        results["status_scan_10k_time"] = end_status - start_status
-        # Verify status actually detected the change
-        results["status_detected"] = "file_5000.txt" in status.modified
-
-        # --- TEST 4: Deep History Traversal (1,000 commits) ---
-        # Build 1,000 linear commits (empty worktree changes to keep it fast)
-        parent_sha = commit_sha
-        for j in range(1000):
-            c = Commit(tree_sha=tree_sha, parent_shas=[parent_sha], message=f"log record {j}")
-            parent_sha = c.write(objects_dir)
-        
-        # Measure traversal
-        start_log = time.perf_counter()
-        history = log_history(dg_dir, start_sha=parent_sha)
-        end_log = time.perf_counter()
-        
-        results["log_1k_traversal_time"] = end_log - start_log
-        results["log_1k_count"] = len(history)
-
+        return {name: _measure(tool, Path(directory) / name, files, commits) for name, tool in tools.items()}
     finally:
-        shutil.rmtree(temp_repo_root)
-
-    # Note: legacy (simulated) is removed as per Engineering Mode objectives.
-    return results
+        shutil.rmtree(directory, ignore_errors=True)

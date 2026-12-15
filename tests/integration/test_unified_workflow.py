@@ -12,7 +12,6 @@ from deep.commands.add_cmd import run as add_run
 from deep.commands.commit_cmd import run as commit_run
 from deep.commands.branch_cmd import run as branch_run
 from deep.commands.checkout_cmd import run as checkout_run
-from deep.commands.issue_cmd import run as issue_run
 from deep.commands.pr_cmd import run as pr_run
 from deep.commands.status_cmd import run as status_run
 from deep.core.issue import IssueManager

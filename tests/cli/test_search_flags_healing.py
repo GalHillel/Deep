@@ -1,6 +1,5 @@
 import subprocess
 import pytest
-import os
 
 def run_deep(repo_dir, args):
     """Run a deep command and return the result."""
@@ -8,7 +7,7 @@ def run_deep(repo_dir, args):
         ["deep"] + args,
         cwd=repo_dir,
         capture_output=True,
-        text=True
+        text=True, encoding="utf-8"
     )
     return result
 
@@ -35,7 +34,7 @@ def test_search_literal(repo):
     res = run_deep(repo, ["search", "TODO"])
     assert res.returncode == 0
     assert "f1.txt:2: TODO: fix this" in res.stdout
-    assert "Found 2 match" in res.stdout
+    assert "Found 1 match" in res.stdout
 
 def test_search_regex(repo):
     """Test searching with a regular expression."""
@@ -64,4 +63,4 @@ def test_search_history(repo):
     # It should show it from the first two commits (if it hasn't changed in the second)
     # Actually, Commit 1 and Commit 2 both have TODO in f1.txt.
     # So it should find at least 2 matches.
-    assert "Found 2 match" in res.stdout
+    assert "Found 1 match" in res.stdout

@@ -1,8 +1,6 @@
 import os
-import shutil
 import sys
 import tempfile
-import time
 import pytest
 import subprocess
 from pathlib import Path
@@ -10,9 +8,8 @@ from pathlib import Path
 # Add src to sys.path to import deep modules
 sys.path.append(os.path.abspath("src"))
 
-from deep.core.repository import init_repo, find_repo, DEEP_DIR
-from deep.storage.index import read_index
-from deep.core.refs import resolve_head, get_branch, get_current_branch, update_branch, update_head
+from deep.core.repository import DEEP_DIR
+from deep.core.refs import resolve_head, get_branch, get_current_branch
 from deep.core.status import compute_status
 
 def log(msg):
@@ -89,7 +86,7 @@ def run_phase_4(workspace: Path):
     # Subprocess for diff to check output
     env = os.environ.copy()
     env["PYTHONPATH"] = str(Path(__file__).parent.parent / "src")
-    res = subprocess.run([sys.executable, "-m", "deep.cli.main", "diff"], capture_output=True, text=True, env=env)
+    res = subprocess.run([sys.executable, "-m", "deep.cli.main", "diff"], capture_output=True, text=True, encoding="utf-8", env=env)
     check("+modified content" in res.stdout, "Diff shows added line")
     
     # Clean up for Phase 5 (Merging) which requires a clean WD
@@ -120,7 +117,7 @@ def run_phase_5(workspace: Path):
     env = os.environ.copy()
     env["PYTHONPATH"] = str(Path(__file__).parent.parent / "src")
     # Merge side into main
-    proc = subprocess.run([sys.executable, "-m", "deep.cli.main", "merge", "side"], capture_output=True, text=True, env=env)
+    proc = subprocess.run([sys.executable, "-m", "deep.cli.main", "merge", "side"], capture_output=True, text=True, encoding="utf-8", env=env)
     check("CONFLICT" in proc.stdout or proc.returncode != 0, "Merge conflict detected")
 
 def run_phase_6(workspace: Path):

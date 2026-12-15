@@ -1,5 +1,4 @@
 import os
-import pytest
 
 def test_massive_history_performance(repo_factory):
     """Test performance with 200 commits."""

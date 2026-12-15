@@ -1,6 +1,3 @@
-import pytest
-import os
-from pathlib import Path
 
 def test_gc_and_repack_flow(repo_factory):
     """Verify GC integrity and repack."""

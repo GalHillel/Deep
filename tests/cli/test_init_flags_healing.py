@@ -1,7 +1,4 @@
 import subprocess
-import os
-import shutil
-import pytest
 from pathlib import Path
 
 def get_head_content(repo_dir: Path, bare: bool = False) -> str:
@@ -86,7 +83,7 @@ def test_init_conflict_file(tmp_path):
     conflict_file = cwd / "conflict.txt"
     conflict_file.write_text("already here")
     
-    res = subprocess.run(["deep", "init", "conflict.txt"], cwd=str(cwd), capture_output=True, text=True)
+    res = subprocess.run(["deep", "init", "conflict.txt"], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8")
     
     assert res.returncode != 0
     assert "error" in res.stderr.lower()
@@ -99,7 +96,7 @@ def test_init_conflict_dotdeep_file(tmp_path):
     from deep.core.constants import DEEP_DIR
     (cwd / DEEP_DIR).write_text("I am a file, not a dir")
     
-    res = subprocess.run(["deep", "init"], cwd=str(cwd), capture_output=True, text=True)
+    res = subprocess.run(["deep", "init"], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8")
     
     assert res.returncode != 0
     assert "error" in res.stderr.lower()

@@ -9,13 +9,13 @@ from pathlib import Path
 # Add src to path
 sys.path.append(os.path.abspath("src"))
 
-from deep.core.repository import init_repo, find_repo,DEEP_DIR
+from deep.core.repository import init_repo, DEEP_DIR
 from deep.commands import (
     add_cmd, commit_cmd, checkout_cmd, merge_cmd, 
     reset_cmd, branch_cmd, status_cmd, rm_cmd, mv_cmd,
     diff_cmd, log_cmd
 )
-from deep.core.refs import resolve_head, list_branches, get_current_branch
+from deep.core.refs import resolve_head, get_current_branch
 
 class SafeArgs:
     def __init__(self, **kwargs):

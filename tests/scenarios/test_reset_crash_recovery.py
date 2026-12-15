@@ -1,7 +1,5 @@
-import os
 import pytest
-from pathlib import Path
-from deep.core.repository import init_repo,DEEP_DIR
+from deep.core.repository import init_repo
 from deep.storage.txlog import TransactionLog
 from deep.core.refs import resolve_head
 from deep.cli.main import main

@@ -3,7 +3,6 @@ import subprocess
 import sys
 import time
 import multiprocessing
-import pytest
 from pathlib import Path
 
 def run_deep(*args, cwd=None):
@@ -11,7 +10,7 @@ def run_deep(*args, cwd=None):
         [sys.executable, "-m", "deep.cli.main", *args],
         cwd=cwd,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         env={**os.environ, "PYTHONPATH": str(Path.cwd() / "src")}
     )
 

@@ -1,9 +1,8 @@
 """
-deep.core.plugin
-~~~~~~~~~~~~~~~~~~~~
-Plugin management system.
-Allows extending Deep with custom subcommands and lifecycle hooks.
-Plugins are discovery from .deep/plugins/*.py
+deep.plugins.plugin
+~~~~~~~~~~~~~~~~~~~
+Loads the Python files in ``.deep/plugins``, which can add commands and react to
+commits. A plugin defines ``register(manager)``.
 """
 
 from __future__ import annotations
@@ -11,10 +10,8 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, TYPE_CHECKING
+from typing import Callable, Dict
 
-if TYPE_CHECKING:
-    import argparse
 
 class PluginManager:
     """Discovers and loads Deep plugins."""
@@ -47,15 +44,14 @@ class PluginManager:
             return
 
         module = importlib.util.module_from_spec(spec)
-        # Inject 'deep' into the module global namespace if needed
-        # but usually plugins just import from deep.core
-        
-        # Add a reference to the manager so the plugin can register itself
+        # Older plugins register themselves through this name while they load.
         setattr(module, "__plugin_manager__", self)
         
         try:
             spec.loader.exec_module(module)
-            # Plugins usually call manager.register_command or manager.register_hook in their top-level code
+            register = getattr(module, "register", None)
+            if callable(register):
+                register(self)
         except Exception as e:
             print(f"Error loading plugin {path.name}: {e}", file=sys.stderr)
 

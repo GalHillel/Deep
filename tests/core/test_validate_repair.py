@@ -1,18 +1,14 @@
-import os
 import subprocess
 import shutil
-import time
 import sys
 from pathlib import Path
-import pytest
 import tempfile
 
-from deep.cli.main import main as deep_main
 from deep.core.repository import DEEP_DIR
 
 def run_cmd(cmd, cwd=None, input=None):
     print(f"\n> {' '.join(cmd)}")
-    result = subprocess.run(cmd, cwd=cwd, input=input, capture_output=True, text=True)
+    result = subprocess.run(cmd, cwd=cwd, input=input, capture_output=True, text=True, encoding="utf-8")
     if result.returncode != 0:
         print(f"ERROR: {result.stderr.strip()}")
     return result

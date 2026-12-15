@@ -9,13 +9,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
 from deep.commands.commit_cmd import run as commit_run
 from deep.commands.add_cmd import run as add_run
-from deep.core.repository import init_repo,DEEP_DIR
+from deep.core.repository import init_repo
 from deep.storage.txlog import TransactionLog
 
 

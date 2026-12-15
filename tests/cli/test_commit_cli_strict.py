@@ -1,12 +1,7 @@
 import subprocess
-import os
-import time
 import pytest
-import multiprocessing
-import sys
 import concurrent.futures
 from pathlib import Path
-from deep.storage.index import read_index
 from deep.core.repository import DEEP_DIR
 
 def get_head_sha(repo_dir: Path) -> str:
@@ -28,12 +23,12 @@ def worker_commit_cli(repo_dir, file_name, commit_msg):
         file_path.write_text(f"content of {file_name}")
         
         # Add
-        r_add = subprocess.run(["deep", "add", file_name], cwd=str(repo_dir), capture_output=True, text=True)
+        r_add = subprocess.run(["deep", "add", file_name], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8")
         if r_add.returncode != 0:
             return False, f"Add failed: {r_add.stderr}"
             
         # Commit
-        r_cmt = subprocess.run(["deep", "commit", "-m", commit_msg], cwd=str(repo_dir), capture_output=True, text=True)
+        r_cmt = subprocess.run(["deep", "commit", "-m", commit_msg], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8")
         if r_cmt.returncode != 0:
             # Tolerable error in HIGH concurrency: another worker committed our changes
             if "No changes to commit" in r_cmt.stdout or "No changes to commit" in r_cmt.stderr:
@@ -58,7 +53,7 @@ def test_cli_commit_success(tmp_repo_with_init):
     
     # Commit
     msg = "Initial commit"
-    result = subprocess.run(["deep", "commit", "-m", msg], cwd=str(repo_dir), capture_output=True, text=True)
+    result = subprocess.run(["deep", "commit", "-m", msg], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8")
     assert result.returncode == 0
     
     # Verify HEAD
@@ -80,7 +75,7 @@ def test_cli_commit_empty(tmp_repo_with_init):
     head_before = get_head_sha(repo_dir)
     
     # Try to commit nothing
-    result = subprocess.run(["deep", "commit", "-m", "empty"], cwd=str(repo_dir), capture_output=True, text=True)
+    result = subprocess.run(["deep", "commit", "-m", "empty"], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8")
     assert result.returncode != 0
     assert "nothing to commit" in result.stderr.lower()
     
@@ -118,7 +113,7 @@ def test_cli_commit_concurrent(tmp_repo_with_init):
     # Verify we have all 4 items in the final state
     # Due to concurrency, some workers might have committed others' changes.
     # The key is that ALL 4 worker files must be in the final tree.
-    from deep.storage.objects import read_object, Commit
+    from deep.storage.objects import read_object
     head_sha = (dg_dir / "HEAD").read_text().strip()
     if head_sha.startswith("ref:"):
         ref_path = dg_dir / head_sha.split(" ")[1]

@@ -6,10 +6,9 @@ Internal debug command to verify raw tree entry modes and object types.
 
 import sys
 from deep.core.errors import DeepCLIException
-from pathlib import Path
 from deep.core.constants import DEEP_DIR
 from deep.core.repository import find_repo
-from deep.storage.objects import read_object, Tree, Blob
+from deep.storage.objects import read_object, Tree
 
 def run(args) -> None:
     try:

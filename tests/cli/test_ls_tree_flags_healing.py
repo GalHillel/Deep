@@ -1,6 +1,5 @@
 import subprocess
 import pytest
-import os
 
 def run_deep(repo_dir, args):
     """Run a deep command and return the result."""
@@ -8,7 +7,7 @@ def run_deep(repo_dir, args):
         ["deep"] + args,
         cwd=repo_dir,
         capture_output=True,
-        text=True
+        text=True, encoding="utf-8"
     )
     return result
 
@@ -48,9 +47,8 @@ def test_ls_tree_recursive(repo):
     """Test recursive ls-tree output."""
     res = run_deep(repo, ["ls-tree", "-r", "HEAD"])
     assert res.returncode == 0
-    # Should show subdir AND f2.txt
-    assert "040000 tree" in res.stdout
-    assert "subdir" in res.stdout
+    # Files only, with their full path, as in Git
+    assert "040000 tree" not in res.stdout
     assert "subdir/f2.txt" in res.stdout
     assert "100644 blob" in res.stdout
 

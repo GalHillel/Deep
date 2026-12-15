@@ -8,7 +8,7 @@ def run_deep(repo_dir, args):
         ["deep"] + args,
         cwd=repo_dir,
         capture_output=True,
-        text=True
+        text=True, encoding="utf-8"
     )
     return result
 
@@ -35,7 +35,7 @@ def test_show_default_head(repo):
     res = run_deep(repo, ["show"])
     assert "commit" in res.stdout
     assert "Commit 2" in res.stdout
-    assert "diff --deep a/f2.txt b/f2.txt" in res.stdout
+    assert "diff --git a/f2.txt b/f2.txt" in res.stdout
     assert "+v2" in res.stdout
 
 def test_show_specific_commit(repo):
@@ -53,5 +53,5 @@ def test_show_specific_commit(repo):
     res = run_deep(repo, ["show", sha])
     assert "commit" in res.stdout
     assert "Commit 1" in res.stdout
-    assert "diff --deep a/f1.txt b/f1.txt" in res.stdout
+    assert "diff --git a/f1.txt b/f1.txt" in res.stdout
     assert "+v1" in res.stdout

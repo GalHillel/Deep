@@ -6,7 +6,6 @@ Manage the commit-graph index.
 
 from __future__ import annotations
 from deep.core.errors import DeepCLIException
-import sys
 from pathlib import Path
 from rich.console import Console
 
@@ -36,7 +35,7 @@ def run(args):
         cg = DeepHistoryGraph(dg_dir)
         if not cg.load():
             console.print("[red]Deep: error: Could not load commit-graph or it does not exist.[/red]")
-            return
+            raise DeepCLIException(1)
             
         # Verify a sample
         if cg._oids:

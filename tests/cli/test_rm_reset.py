@@ -13,7 +13,6 @@ import pytest
 from deep.storage.index import read_index
 from deep.core.refs import resolve_head
 from deep.cli.main import main
-from deep.core.errors import DeepCLIException
 
 
 @pytest.fixture()
@@ -38,6 +37,10 @@ class TestRm:
         f = repo / "a.txt"
         f.write_text("aaa")
         main(["add", str(f)])
+        with pytest.raises(SystemExit):
+            main(["rm", str(f)])  # the only copy is the staged one
+        assert f.exists()
+        main(["commit", "-m", "a"])
         main(["rm", str(f)])
         assert not f.exists()
         idx = read_index(repo / ".deep")
@@ -55,6 +58,7 @@ class TestRm:
         a.write_text("a")
         b.write_text("b")
         main(["add", str(a), str(b)])
+        main(["commit", "-m", "both"])
         main(["rm", str(a), str(b)])
         assert not a.exists()
         assert not b.exists()

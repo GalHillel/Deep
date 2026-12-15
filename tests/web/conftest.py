@@ -1,60 +1,46 @@
+"""A running Deep Studio for a repository with three commits."""
+
+import http.client
+import json
+import threading
+
 import pytest
-import multiprocessing
-import time
-import socket
-from pathlib import Path
-from deep.web.dashboard import start_dashboard
-from deep.core.repository import init_repo
+
 from deep.cli.main import main
+from deep.web.dashboard import create_server
 
-def get_free_port():
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(('', 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
-@pytest.fixture(scope="session")
-def dashboard_server(tmp_path_factory):
-    """
-    Starts a dashboard server with a sample repository containing 3 commits.
-    Yields (port, repo_path).
-    """
-    tmp_dir = tmp_path_factory.mktemp("dashboard_session")
-    repo = tmp_dir / "repo"
+class Studio:
+    def __init__(self, repo, server):
+        self.repo, self.port = repo, server.server_address[1]
+
+    def request(self, method, path, body=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        payload = None if body is None else json.dumps(body)
+        connection.request(method, path, payload, headers or {})
+        response = connection.getresponse()
+        data = response.read()
+        connection.close()
+        return response, data
+
+    def get(self, path):
+        return json.loads(self.request("GET", path)[1])
+
+    def post(self, route, **body):
+        return json.loads(self.request("POST", route, body)[1])
+
+
+@pytest.fixture
+def studio(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
     repo.mkdir()
-    init_repo(repo)
-    
-    # Create 3 commits
-    import os
-    orig_cwd = os.getcwd()
-    os.chdir(repo)
-    try:
-        for i in range(3):
-            f = repo / f"file_{i}.txt"
-            f.write_text(f"content {i}")
-            main(["add", str(f)])
-            main(["commit", "-m", f"commit {i}"])
-    finally:
-        os.chdir(orig_cwd)
-        
-    port = get_free_port()
-    proc = multiprocessing.Process(target=start_dashboard, args=(repo, "127.0.0.1", port))
-    proc.daemon = True
-    proc.start()
-    
-    # Wait for server
-    import requests
-    max_retries = 20
-    while max_retries > 0:
-        try:
-            requests.get(f"http://127.0.0.1:{port}/api/status")
-            break
-        except:
-            time.sleep(0.5)
-            max_retries -= 1
-            
-    yield port, repo
-    
-    proc.terminate()
-    proc.join()
+    monkeypatch.chdir(repo)
+    main(["init"])
+    for i in range(3):
+        (repo / f"file_{i}.txt").write_bytes(b"content %d\n" % i)
+        main(["add", "."])
+        main(["commit", "-m", f"commit {i}"])
+    with create_server(repo, port=0) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield Studio(repo, server)
+        server.shutdown()

@@ -1,11 +1,7 @@
 import pytest
-import shutil
-import os
-from pathlib import Path
 from deep.cli.main import main
 from deep.core.repository import init_repo
 from deep.core.errors import DeepCLIException
-from deep.platform.platform import PlatformManager
 
 def test_repo_help(capsys):
     """Test 'deep repo -h' correctly outputs help text."""
@@ -14,8 +10,8 @@ def test_repo_help(capsys):
     assert cm.value.code == 0
     
     out, _ = capsys.readouterr()
-    assert "Interface with and manage repositories hosted on the Deep platform" in out
-    assert "{create,delete,list,clone,permit}" in out
+    assert "usage: deep repo" in out
+    assert "{create,delete,list,permit}" in out
 
 def test_repo_create_delete(tmp_path, monkeypatch, capsys):
     """Test repository creation and deletion."""
@@ -35,7 +31,13 @@ def test_repo_create_delete(tmp_path, monkeypatch, capsys):
     assert "test-repo" in out
 
     # 3. Delete
-    main(["repo", "delete", "test-repo"])
+    with pytest.raises(DeepCLIException):
+        main(["repo", "delete", "test-repo"])  # not without a confirmation
+    for name in ("..", ".", "../repos", "a/b", "C:x"):
+        with pytest.raises(DeepCLIException):
+            main(["repo", "delete", name, "--yes"])
+    assert (server_root / "repos" / "test-repo").exists()
+    main(["repo", "delete", "test-repo", "--yes"])
     out, _ = capsys.readouterr()
     assert "Repository 'test-repo' deleted" in out
     assert not (server_root / "repos" / "test-repo").exists()
@@ -52,7 +54,7 @@ def test_repo_permit_validation(tmp_path, monkeypatch, capsys):
     assert cm.value.code == 1
     
     _, err = capsys.readouterr()
-    assert "Error: '--user' and '--role' are required" in err
+    assert "'--user' and '--role' are required" in err
 
 def test_repo_permit_success(tmp_path, monkeypatch, capsys):
     """Test successful permission assignment."""

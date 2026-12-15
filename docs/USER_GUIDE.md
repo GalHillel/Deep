@@ -1,740 +1,285 @@
-# Deep User Guide
+# User guide
 
-Practical, day-in-the-life workflows for Deep. This covers the operations you'll use daily — from first commit to merge conflict resolution to P2P sync.
+If you know Git, you know most of this already. The differences are listed in
+[Migrating from Git](migrating-from-git.md#what-is-different).
 
-For command-level details, see [CLI Reference](CLI_REFERENCE.md). For architecture, see [ARCHITECTURE.md](ARCHITECTURE.md).
+- [Setting up](#setting-up) · [Committing](#committing) · [Branches](#branches) ·
+  [Conflicts](#conflicts) · [Rebase](#rebase) · [Remotes](#remotes) · [Stash](#stash) ·
+  [Undoing](#undoing) · [Looking at history](#looking-at-history) ·
+  [Revisions](#naming-a-commit)
+- [Upkeep](#upkeep) · [Ignoring files](#ignoring-files) · [Hooks](#hooks) · [Plugins](#plugins) ·
+  [Pull requests, issues, pipelines](#pull-requests-issues-and-pipelines) ·
+  [Suggestions](#suggestions) · [Configuration](#configuration)
 
----
+## Setting up
 
-## Getting Started
-
-### Initialize a Repository
-
-```bash
-mkdir my-project && cd my-project
+```console
+deep config --global user.name "Ada"
+deep config --global user.email ada@example.com
+deep init project
 ```
 
-```bash
-deep init
-```
+`deep init` creates the directory `.deep`, which holds the whole repository.
+Copying the project directory copies its history.
 
-This creates a `.deep/` directory with the object store, refs, index, WAL, and configuration.
+## Committing
 
-### Your First Commit
-
-```bash
-echo "# My Project" > README.md
-```
-
-```bash
-deep add README.md
-```
-
-```bash
-deep commit -m "Initial commit"
-```
-
-What happens under the hood:
-
-1. `deep add` hashes the file content, stores it as a blob in the CAS, and updates the staging index
-2. `deep commit` reads the index, builds a tree hierarchy, creates a commit object, writes a WAL entry, and advances the branch pointer — all atomically
-
-### Check Status
-
-```bash
+```console
 deep status
+deep add notes.txt src          # files or directories
+deep add .                      # everything that is not ignored, deletions too
+deep commit -m "Explain the plan"
+deep commit -a -m "..."         # stage changed files that are tracked, then commit
+deep commit                     # opens your editor
+deep commit --amend             # replace the last commit
 ```
 
-Shows three categories:
-- **Staged changes** (green) — ready to commit
-- **Unstaged modifications** (red) — changed but not staged
-- **Untracked files** — new files not yet tracked
+`deep rm` and `deep mv` delete and rename files and stage that. `deep rm`
+refuses if a file has changes that are in no commit; `--cached` keeps the file
+on disk, `-f` deletes it anyway.
 
-For scripts, use:
+## Branches
 
-```bash
-deep status --porcelain
-```
-
-The output format is stable and machine-parseable.
-
-### Set Your Identity
-
-```bash
-deep config user.name "Alice"
-```
-
-```bash
-deep config user.email "alice@example.com"
-```
-
-Global (applies to all repositories):
-
-```bash
-deep config --global user.name "Alice"
-```
-
----
-
-## Branching
-
-### Create and Switch
-
-```bash
-deep branch feature
-```
-
-```bash
-deep checkout feature
-```
-
-Or do both at once:
-
-```bash
-deep checkout -b feature
-```
-
-A branch is a file in `.deep/refs/heads/` containing a 40-character SHA. Creating one is instantaneous.
-
-### List Branches
-
-```bash
-deep branch
-```
-
-```bash
-deep branch -a
-```
-
-```bash
-deep branch -v
-```
-
-### Delete a Branch
-
-```bash
-deep branch -d feature
-```
-
----
-
-## Merging
-
-### Fast-Forward Merge
-
-If the target branch has all your current commits as ancestors, Deep moves the pointer forward without creating a merge commit.
-
-```bash
+```console
+deep branch                     # list; -v shows commits, -a includes remote branches
+deep checkout -b idea           # create and switch
 deep checkout main
+deep merge idea
+deep branch -d idea             # refuses if it is not merged; -D does not
 ```
 
-```bash
-deep merge feature
+`checkout` takes your uncommitted changes along if they do not touch files that
+differ between the branches. Otherwise it stops and changes nothing.
+
+## Conflicts
+
+When both sides changed the same lines, `deep merge` writes both versions into
+the file and stops:
+
+```
+<<<<<<< OURS
+our line
+=======
+their line
+>>>>>>> THEIRS
 ```
 
-### Three-Way Merge
+Edit the file, then:
 
-If both branches have diverged, Deep finds the Lowest Common Ancestor (LCA), diffs `base→ours` and `base→theirs`, and combines:
-
-```bash
-deep merge feature
+```console
+deep add notes.txt
+deep commit -m "Merge idea"
 ```
 
-Conflicts produce standard `<<<<<<<` / `=======` / `>>>>>>>` markers. To resolve:
+or go back to the state before the merge with `deep merge --abort`.
 
-```bash
-# 1. Edit conflicting files
-# 2. Stage resolved files
-deep add resolved_file.py
-# 3. Commit
-deep commit -m "Resolve merge conflicts"
-```
+## Rebase
 
-### Force a Merge Commit
-
-```bash
-deep merge --no-ff feature
-```
-
-### Abort a Merge
-
-```bash
-deep merge --abort
-```
-
----
-
-## Rebasing
-
-Replay your commits on top of another branch for a clean linear history.
-
-```bash
-deep checkout feature
-```
-
-```bash
+```console
+deep checkout idea
 deep rebase main
 ```
 
-If conflicts arise:
+This replays your commits on top of `main`. It is all or nothing: if a commit
+does not apply, Deep names the conflicting files and the branch stays where it
+was. Merge instead in that case. There is no interactive rebase.
 
-```bash
-deep add <resolved-files>
+## Remotes
+
+```console
+deep remote add origin git@github.com:you/project.git
+deep push -u origin main        # -u: remember it for "deep push" and "deep pull"
+deep push
+deep fetch                      # updates origin/main, not your branch
+deep pull                       # fetch and merge; --rebase to rebase
+deep push --tags
+deep push origin idea:review    # push "idea" as "review"
 ```
 
-```bash
-deep rebase --continue
-```
+A push that would drop commits on the remote is refused. `--force` overrides it.
 
-Or cancel:
+| Remote | Address |
+|---|---|
+| GitHub, GitLab or any Git server | `https://host/user/repo.git`, `git@host:user/repo.git` |
+| A directory with a Deep repository | `../other` |
+| A directory with a Git repository | `../other` (clone and fetch only) |
+| A Deep daemon | `deep://host:9090` |
 
-```bash
-deep rebase --abort
-```
+**Credentials.** SSH uses the system's `ssh` with your keys. For HTTPS, Deep reads
+`GH_TOKEN` or `GITHUB_TOKEN` for github.com, `GL_TOKEN` or `GITLAB_TOKEN` for
+gitlab.com, and `DEEP_TOKEN` with `DEEP_TOKEN_HOST` for any other host. A token is
+sent to its own host only.
 
-### Interactive Rebase
+**Partial copies.** `deep clone --depth 1 URL` fetches recent history only.
+`deep clone --filter blob:none URL` fetches file contents when they are needed.
 
-```bash
-deep rebase -i HEAD~3
-```
+**Your own server.** `deep daemon --host 0.0.0.0 --port 9090` serves the
+repository in the current directory. Traffic is not encrypted, so use it on a
+network you trust. See [SECURITY](../SECURITY.md).
 
----
+## Stash
 
-## Working with Remotes
-
-### Add a Remote
-
-```bash
-deep remote add origin https://github.com/user/repo.git
-```
-
-### Push
-
-```bash
-deep push origin main
-```
-
-Set upstream tracking:
-
-```bash
-deep push -u origin main
-```
-
-Push tags:
-
-```bash
-deep push --tags origin
-```
-
-Force push (overwrites remote history):
-
-```bash
-deep push --force origin main
-```
-
-### Pull
-
-```bash
-deep pull origin main
-```
-
-Rebase instead of merge:
-
-```bash
-deep pull --rebase origin main
-```
-
-### Fetch
-
-```bash
-deep fetch origin
-```
-
-```bash
-deep fetch --all
-```
-
-### Clone
-
-```bash
-deep clone https://github.com/user/repo.git
-```
-
-```bash
-deep clone --depth 1 https://github.com/user/repo.git
-```
-
-```bash
-deep clone --filter blob:none https://github.com/user/repo.git
-```
-
----
-
-## P2P Synchronization
-
-Deep syncs directly between machines on your local network. No server. No accounts. No configuration.
-
-### Discover Peers
-
-```bash
-deep p2p discover
-```
-
-Lists all Deep repositories broadcasting on the LAN via UDP multicast.
-
-### Sync with a Peer
-
-```bash
-deep p2p sync <peer-id>
-```
-
-### Start the P2P Listener
-
-```bash
-deep p2p start --port 5007
-```
-
-### Check P2P Status
-
-```bash
-deep p2p status
-```
-
----
-
-## Stashing
-
-Temporarily shelve uncommitted changes to work on something else.
-
-```bash
-deep stash save "work in progress"
-```
-
-```bash
+```console
+deep stash                      # put changes aside; untracked files stay
 deep stash list
+deep stash pop                  # bring them back
+deep stash apply stash@{1}      # bring back, but keep the stash
+deep stash drop stash@{0}
 ```
 
-```bash
-deep stash pop
-```
+If `pop` runs into a conflict, the stash is kept.
 
-```bash
-deep stash apply
-```
+## Undoing
 
-```bash
-deep stash drop
-```
+| I want to | Command |
+|---|---|
+| take a file out of the next commit | `deep reset notes.txt` |
+| throw away my edits to a file | `deep checkout -- notes.txt` |
+| undo the last commit, keep the changes staged | `deep reset --soft HEAD~1` |
+| undo the last commit, merge, reset or rebase | `deep rollback` |
+| make everything match a commit, losing local edits | `deep reset --hard COMMIT` |
 
-```bash
-deep stash clear
-```
+`rollback` reads the write-ahead log, so it goes back to where the branch was
+before the last operation, and it refuses if uncommitted changes are in the way.
 
----
+Replaced commits are not deleted at once. Find their ID in the output of the
+command that replaced them, or with `deep fsck`, and return to them with
+`deep reset --hard ID`.
 
-## Undoing Things
+## Looking at history
 
-### Unstage a File
-
-```bash
-deep reset HEAD file.txt
-```
-
-### Discard Working Tree Changes
-
-```bash
-deep checkout -- file.txt
-```
-
-### Undo the Last Commit (Keep Changes Staged)
-
-```bash
-deep reset --soft HEAD~1
-```
-
-### Undo the Last Commit (Discard Everything)
-
-```bash
-deep reset --hard HEAD~1
-```
-
-### WAL Rollback
-
-Revert the entire last transaction using the Write-Ahead Log:
-
-```bash
-deep rollback
-```
-
-Verify WAL integrity before rolling back:
-
-```bash
-deep rollback --verify
-```
-
----
-
-## Tagging
-
-### Lightweight Tag
-
-```bash
-deep tag v1.0.0
-```
-
-### Annotated Tag
-
-```bash
-deep tag -a v1.0.0 -m "Release 1.0.0"
-```
-
-### Delete a Tag
-
-```bash
-deep tag -d v1.0.0
-```
-
-### List Tags
-
-```bash
-deep tag
-```
-
----
-
-## Inspecting History
-
-### Log
-
-```bash
-deep log
-```
-
-```bash
-deep log --oneline
-```
-
-```bash
-deep log -n 10
-```
-
-```bash
+```console
+deep log --oneline -n 10
+deep log main..idea             # commits on idea that main does not have
 deep log --graph
+deep show HEAD~1
+deep diff                       # working directory against the index
+deep diff --staged              # index against the last commit
+deep diff main idea --stat
+deep blame src/app.py
+deep search "TODO|FIXME"        # every version of every file
 ```
 
-```bash
-deep log main..feature
-```
+The output of `deep diff` can be applied with `git apply` or `patch -p1`.
 
-### Diff
+## Naming a commit
 
-```bash
-deep diff
-```
+| Form | Meaning |
+|---|---|
+| `a1b2c3d` | an ID, or its first 4 or more characters |
+| `HEAD`, `main`, `v1.0`, `origin/main` | the current commit, a branch, a tag, a remote branch |
+| `main~3` | three commits back, along first parents |
+| `HEAD^2` | the second parent of a merge |
+| `ORIG_HEAD` | where HEAD was before the last merge, reset or rebase |
 
-```bash
-deep diff --cached
-```
+## Upkeep
 
-```bash
-deep diff HEAD~3 HEAD
-```
+None of this is needed for daily work. Deep packs its storage by itself once a day.
 
-```bash
-deep diff --stat
-```
-
-### Show
-
-```bash
-deep show HEAD
-```
-
-```bash
-deep show abc1234
-```
-
-### Graph
-
-```bash
-deep graph
-```
-
-```bash
-deep graph --all
-```
-
-```bash
-deep graph -n 50
-```
-
-### Search
-
-```bash
-deep search "TODO"
-```
-
----
-
-## AI-Assisted Workflows
-
-### Generate a Commit Message
-
-```bash
-deep commit --ai -a
-```
-
-Preview without committing:
-
-```bash
-deep ai suggest
-```
-
-### Code Review
-
-```bash
-deep ai review
-```
-
-### Predict Merge Conflicts
-
-```bash
-deep ai predict-merge --source feature --branch main
-```
-
-### Suggest a Branch Name
-
-```bash
-deep ai branch-name --description "add caching to storage"
-```
-
-### Automated Refactoring
-
-```bash
-deep ai refactor
-```
-
----
-
-## Platform Features (Offline PR/Issue/CI)
-
-Deep stores Pull Requests, Issues, and CI/CD pipeline runs as JSON inside `.deep/platform/`. They replicate with your objects — clone a repo and get the full project management history.
-
-### Pull Requests
-
-```bash
-deep pr create --title "Add caching" --head feature --base main
-```
-
-```bash
-deep pr list
-```
-
-```bash
-deep pr show 1
-```
-
-```bash
-deep pr merge 1
-```
-
-### Issues
-
-```bash
-deep issue create --title "Fix login crash" --type bug --priority high
-```
-
-```bash
-deep issue list
-```
-
-```bash
-deep issue close 1
-```
-
-### CI/CD Pipelines
-
-Define jobs in `.deepci.yml`:
-
-```yaml
-jobs:
-  - name: "Lint"
-    command: "flake8 src/"
-  - name: "Test"
-    command: "pytest tests/ -q"
-```
-
-```bash
-deep pipeline run
-```
-
-```bash
-deep pipeline list
-```
-
-```bash
-deep pipeline status 1
-```
-
----
-
-## Deep Studio (Visual Dashboard)
-
-Launch the browser-based dashboard:
-
-```bash
-deep studio
-```
-
-Opens at `http://127.0.0.1:9000`. Features:
-
-- Interactive commit DAG visualization
-- File explorer with built-in editor
-- Staging, committing, and discarding from the UI
-- Branch management and merging
-- PR and Issue management panels
-- AI commit message suggestions
-
-Custom port:
-
-```bash
-deep studio --port 8080
-```
-
-For full API documentation, see [STUDIO.md](STUDIO.md).
-
----
-
-## Repository Maintenance
-
-### Health Check
-
-```bash
-deep doctor
-```
-
-```bash
-deep doctor --fix
-```
-
-### Garbage Collection
-
-```bash
+```console
+deep fsck                       # check all objects and references
+deep verify --all               # fsck, plus signatures, audit chain and log
+deep doctor --fix               # move damaged and unused objects out of the way
+deep gc --dry-run               # what would be cleaned up
 deep gc
 ```
 
-```bash
-deep gc --dry-run
-```
+`gc` never deletes at once: unused objects stay in `.deep/quarantine` for 14 days.
 
-### Full Optimization
+**Backups.** Push to a remote, or copy the project directory while no `deep`
+command runs. `deep mirror URL PATH` keeps a complete copy of a remote.
 
-```bash
-deep ultra
-```
+## Ignoring files
 
-Runs GC + repack + commit-graph rebuild in one pass.
-
-### Integrity Verification
-
-```bash
-deep fsck
-```
-
-```bash
-deep verify --all
-```
-
----
+Put patterns in `.deepignore` or `.gitignore`, in any directory. The rules are
+Git's. If both files exist, `.deepignore` has the last word. `deep add --force`
+adds an ignored file.
 
 ## Hooks
 
-Deep supports repository hooks stored in `.deep/hooks/`. Supported hooks:
+Programs in `.deep/hooks` that run at certain moments: `pre-commit`,
+`post-commit`, `pre-push` and `post-merge`. If a `pre-` hook fails, the operation
+stops. `DEEP_DIR` points to the `.deep` directory.
 
-| Hook | Trigger |
-|---|---|
-| `pre-commit` | Before a commit is created |
-| `pre-push` | Before objects are uploaded |
-| `post-merge` | After a successful merge |
-
-Create a hook:
-
-```bash
-mkdir -p .deep/hooks
+```sh
+#!/bin/sh
+python -m pytest -q
 ```
 
-```bash
-echo '#!/bin/sh
-echo "Running pre-commit checks..."
-flake8 src/' > .deep/hooks/pre-commit
-```
-
-```bash
-chmod +x .deep/hooks/pre-commit
-```
-
-On Windows, use `.bat`, `.cmd`, `.exe`, or `.py` extensions. Python hooks are invoked automatically via the interpreter.
-
-Non-zero exit codes abort the operation.
-
----
+A hook named with `.py`, such as `pre-commit.py`, runs with Deep's own Python on
+every system. Otherwise, on Linux and macOS the file must be executable. Windows
+also accepts `.bat`, `.cmd` and `.exe`, and runs a file that starts with
+`#!/bin/sh` if a shell is installed.
 
 ## Plugins
 
-Extend Deep with custom CLI commands by dropping Python files into `.deep/plugins/`.
-
-Example plugin (`.deep/plugins/hello.py`):
-
-```python
-manager = __plugin_manager__
-def hello_handler(args):
-    print("Hello from plugin!")
-manager.register_command("hello", hello_handler)
-```
-
-After saving, `deep hello` is available as a first-class command.
-
-Plugins can also register lifecycle hooks:
+Python files in `.deep/plugins` can add commands and react to commits. They are
+loaded by every `deep` command in that repository, so only install what you trust.
+They are not part of the history and are never cloned.
 
 ```python
-def my_pre_commit(*args, **kwargs):
-    print("Plugin pre-commit hook running!")
-manager.register_hook("pre-commit", my_pre_commit)
+# .deep/plugins/hello.py
+def register(manager):
+    manager.register_command("hello", lambda args: print("Hello", *args))
+    manager.register_hook("post-commit", lambda repo_root, sha, message: print("New:", sha[:7]))
 ```
 
----
+## Pull requests, issues and pipelines
 
-## Configuration Reference
+These live in `.deep` on your machine. They are a local tool: cloning and
+pushing do not transfer them.
 
-Configuration is stored in INI format. Local config (`.deep/config`) overrides global (`~/.deepconfig`).
+```console
+deep issue create -t "Crash on empty file" --type bug
+deep pr create --head idea --base main -t "New idea"
+deep pr review 1 --state approved --comment "Looks good"
+deep pr merge 1
+deep pr sync                    # open them on GitHub, needs GH_TOKEN
+```
 
-| Key | Description | Example |
-|---|---|---|
-| `user.name` | Author name for commits | `"Alice"` |
-| `user.email` | Author email for commits | `"alice@example.com"` |
-| `core.editor` | Preferred text editor | `"vim"` |
-| `core.promisor` | Promisor remote URL (partial clone) | `"https://..."` |
-| `remote.<name>.url` | Remote repository URL | `"https://github.com/..."` |
+A pipeline is a list of commands in `.deepci.yml`:
 
----
+```yaml
+jobs:
+  - name: test
+    command: python -m pytest
+    timeout: 600
+```
 
-## Environment Variables
+`deep pipeline run` runs them one after another in the project directory.
 
-| Variable | Description |
+[Deep Studio](STUDIO.md) (`deep studio`) shows all of this in the browser.
+
+## Suggestions
+
+`deep ai` derives text from your changes with fixed rules. It contains no
+language model and sends nothing anywhere.
+
+```console
+deep ai suggest                 # a commit message for the staged changes
+deep ai review                  # leftover debug code, secrets, very long functions
+deep ai branch-name --description "fix the login page"
+deep ai predict-merge --source main --branch idea
+```
+
+## Configuration
+
+`deep config KEY VALUE` writes to `.deep/config`, `--global` to `~/.deepconfig`.
+Without a value it prints the current one.
+
+| Key | Meaning |
 |---|---|
-| `DEEP_DEBUG` | Set to `1` to enable full stack traces on errors |
-| `DEEP_PASSPHRASE` | Passphrase for the encrypted signing keyring |
-| `DEEP_SANDBOX` | Set to `1` inside sandboxed script execution |
-| `DEEP_DIR` | Set by hooks to the `.deep` directory path |
-| `DEEP_TEST_TIMEOUT` | Override timeout for network-related tests (seconds) |
+| `user.name`, `user.email` | Author of your commits |
+| `remote.NAME.url` | Address of a remote |
+| `branch.NAME.remote`, `branch.NAME.merge` | What a branch tracks |
 
----
-
-## Next Steps
-
-- [CLI Reference](CLI_REFERENCE.md) — every command, every flag
-- [Architecture](ARCHITECTURE.md) — how the layers fit together
-- [Internals](INTERNALS.md) — byte-level object format and algorithms
-- [Deep Studio](STUDIO.md) — visual dashboard documentation
-- [AI Features](AI_FEATURES.md) — smart commit messages, code review, merge prediction
-- [Contributing](../CONTRIBUTING.md) — how to add features and fix bugs
+| Variable | Meaning |
+|---|---|
+| `GH_TOKEN`, `GITHUB_TOKEN`, `GL_TOKEN`, `GITLAB_TOKEN` | Tokens for HTTPS |
+| `DEEP_TOKEN`, `DEEP_TOKEN_HOST` | Token for another host, and that host |
+| `DEEP_AUTHOR_NAME`, `DEEP_AUTHOR_EMAIL` | Author, before the configuration |
+| `DEEP_SSH_COMMAND` | Replacement for `ssh` |
+| `DEEP_KEYRING_PASSPHRASE` | Encrypts the signing keys |
+| `EDITOR`, `VISUAL` | Editor for commit messages |
+| `NO_COLOR`, `FORCE_COLOR` | Turn colour off or on |
+| `DEEP_DEBUG=1` | Show tracebacks and log messages |

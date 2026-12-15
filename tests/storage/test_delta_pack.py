@@ -1,11 +1,9 @@
 import unittest
-import os
 import shutil
 import tempfile
-import zlib
 from pathlib import Path
 from deep.core.repository import init_repo
-from deep.storage.objects import Blob, write_object, read_object
+from deep.storage.objects import Blob, write_object
 from deep.storage.pack import PackWriter, PackReader
 
 class TestDeltaPack(unittest.TestCase):

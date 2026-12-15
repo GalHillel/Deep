@@ -1,55 +1,27 @@
+"""Deep never needs the git program: these commands run with a PATH that holds nothing."""
 import os
-import shutil
 import subprocess
-import pytest
-from pathlib import Path
-from deep.cli.main import main
+import sys
 
-def test_no_git_clone(tmp_path):
-    """Verify deep clone works when git is NOT in PATH."""
-    # 1. Verify git is present normally (sanity check)
-    git_path = shutil.which("git")
-    
-    # 2. Create a clean environment without git
-    env = os.environ.copy()
-    if os.name == "nt":
-        # Windows: remove paths that contain git
-        paths = env.get("PATH", "").split(os.pathsep)
-        clean_paths = [p for p in paths if "git" not in p.lower()]
-        env["PATH"] = os.pathsep.join(clean_paths)
-    else:
-        env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
-        
-    # 3. Verify git is now MISSING
-    assert shutil.which("git", path=env["PATH"]) is None
-    
-    # 4. Try to run a deep command that involves networking
-    # Since we can't easily reach GitHub without a token/network in some envs, 
-    # we'll use a local file:// URL which would normally trigger 'git clone' if we were a wrapper.
-    
-    # Create a source repo
-    src_repo = tmp_path / "src"
-    src_repo.mkdir()
-    os.chdir(src_repo)
-    main(["init"])
-    (src_repo / "file.txt").write_text("hello")
-    main(["add", "file.txt"])
-    main(["commit", "-m", "initial"])
-    
-    # Clone it
-    dest_repo = tmp_path / "dest"
-    # We call main() directly in-process, but we must ensure its context respects the 'no-git' env
-    # if it were to call subprocesses.
-    
-    # We'll use the AuditGuard from conftest.py which is already active.
-    # If it tries to call 'git', it will raise RuntimeError.
-    
-    os.chdir(tmp_path)
-    main(["clone", str(src_repo), str(dest_repo)])
-    
-    assert (dest_repo / "file.txt").exists()
-    assert (dest_repo / ".deep").exists()
-    print("SUCCESS: Clone worked without git in PATH")
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v", "-s"])
+def test_works_without_git_on_path(tmp_path):
+    empty = tmp_path / "bin"
+    empty.mkdir()
+    env = {**os.environ, "PATH": str(empty)}
+
+    def deep(*args, cwd):
+        return subprocess.run([sys.executable, "-m", "deep.cli.main", *args], cwd=cwd, env=env, check=True,
+                              capture_output=True, text=True, encoding="utf-8").stdout
+
+    source = tmp_path / "source"
+    source.mkdir()
+    deep("init", cwd=source)
+    (source / "file.txt").write_text("hello")
+    deep("add", "file.txt", cwd=source)
+    deep("commit", "-m", "initial", cwd=source)
+    deep("clone", str(source), str(tmp_path / "copy"), cwd=tmp_path)
+    assert (tmp_path / "copy" / "file.txt").read_text() == "hello"
+    (tmp_path / "copy" / "file.txt").write_text("changed")
+    deep("commit", "-a", "-m", "second", cwd=tmp_path / "copy")
+    deep("push", "origin", "HEAD:refs/heads/topic", cwd=tmp_path / "copy")
+    assert "second" in deep("log", "topic", cwd=source)

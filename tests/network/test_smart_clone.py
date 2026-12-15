@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from deep.core.repository import DEEP_DIR
+from deep.storage import odb
 from deep.storage.objects import read_object, Blob, Commit
 from deep.cli.main import main
 from deep.network.daemon import DeepDaemon
@@ -82,12 +83,7 @@ def test_shallow_clone(remote_repo: Path, daemon: tuple[DeepDaemon, int], tmp_pa
     obj_dir = dg_dir / "objects"
     
     # Let's check objects in clone
-    shas = []
-    for root, dirs, files in os.walk(obj_dir):
-        if "pack" in root: continue
-        for f in files:
-            if len(Path(root).name) == 2:
-                shas.append(Path(root).name + f)
+    shas = odb.all_object_shas(obj_dir)
     
     # Find the latest commit SHA in remote
     from deep.core.refs import resolve_head
@@ -116,26 +112,14 @@ def test_partial_clone_blobless(remote_repo: Path, daemon: tuple[DeepDaemon, int
     dg_dir = clone_dir / DEEP_DIR
     obj_dir = dg_dir / "objects"
     
-    shas = []
-    for root, dirs, files in os.walk(obj_dir):
-        if "pack" in root: continue
-        for f in files:
-            if len(Path(root).name) == 2:
-                shas.append(Path(root).name + f)
+    shas = odb.all_object_shas(obj_dir)
     
-    # Verify no blobs in the object store
+    # Only what the checkout needed (the three files of the last commit) was fetched
     blobs_found = 0
     for sha in shas:
-        try:
-            # We use the raw file check to avoid instantiating and seeing if it's a blob
-            # but read_object is safer to check type
-            obj = read_object(obj_dir, sha)
-            if isinstance(obj, Blob):
-                blobs_found += 1
-        except:
-            pass
+        blobs_found += isinstance(read_object(obj_dir, sha), Blob)
             
-    assert blobs_found == 0
+    assert blobs_found == 3
     
     # Should still have the commit
     from deep.core.refs import resolve_head

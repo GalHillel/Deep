@@ -11,12 +11,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-import pytest
 
 from deep.core.repository import DEEP_DIR
 from deep.cli.main import main
 from deep.core.status import compute_status
-from deep.core.refs import update_remote_ref, update_branch
+from deep.core.refs import update_branch
 
 def test_porcelain_status(tmp_path: Path):
     repo = tmp_path / "repo"

@@ -5,7 +5,7 @@ import time
 import shutil
 import tempfile
 from pathlib import Path
-from deep.storage.objects import Blob, write_object, read_object, Commit
+from deep.storage.objects import Blob, read_object, Commit
 from deep.core.repository import init_repo, DEEP_DIR
 from deep.core.refs import update_branch
 from deep.network.daemon import DeepDaemon
@@ -28,8 +28,7 @@ class TestProtocolV2(unittest.TestCase):
         with open(self.server_path / "file.txt", "w") as f:
             f.write("hello world")
         
-        from deep.storage.objects import Blob, Tree, TreeEntry, Commit
-        from deep.utils.utils import hash_bytes
+        from deep.storage.objects import Tree, TreeEntry, Commit
         
         objects_dir = self.server_dg / "objects"
         b = Blob(data=b"hello world")
@@ -70,8 +69,7 @@ class TestProtocolV2(unittest.TestCase):
             count = client.fetch(client_objects, self.c_sha)
         
         output = f.getvalue()
-        self.assertIn("Remote: Counting objects...", output)
-        self.assertIn("Remote: Sending packfile...", output)
+        self.assertIn("remote: Preparing objects...", output)
         self.assertTrue(count > 0)
         
         # Verify object exists locally

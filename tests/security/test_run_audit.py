@@ -1,10 +1,6 @@
-import os
 from pathlib import Path
-from collections import defaultdict, deque
-import sys
 import pytest
 
-from deep.cli.main import main
 from deep.core.repository import DEEP_DIR
 
 def run_audit(root_dir):

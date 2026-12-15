@@ -7,9 +7,7 @@ deep.commands.pipeline_cmd
 from __future__ import annotations
 from deep.core.errors import DeepCLIException
 
-import time
 import datetime
-from pathlib import Path
 
 from deep.core.constants import DEEP_DIR
 from deep.core.repository import find_repo
@@ -17,41 +15,6 @@ from deep.core.pipeline import PipelineRunner
 from deep.core.refs import resolve_head
 from deep.utils.ux import Color, print_error, print_success, print_info
 import deep.utils.network as net
-
-def get_description() -> str:
-    return """Local-First CI/CD Pipeline Engine.
-
-Manage, trigger, and monitor build/test pipelines locally.
-Optionally synchronize with GitHub Actions for cloud-based verification.
-"""
-
-def get_epilog() -> str:
-    return """\033[1mEXAMPLES:\033[0m
-
-  \033[1;34m⚓️ deep pipeline list\033[0m
-     Display all localized pipeline runs, their status, and durations.
-
-  \033[1;34m⚓️ deep pipeline trigger\033[0m
-     Initiate a new local pipeline execution for the current HEAD commit.
-
-  \033[1;34m⚓️ deep pipeline status 5\033[0m
-     Show a detailed report for pipeline run #5, including job-level outputs.
-
-  \033[1;34m⚓️ deep pipeline sync\033[0m
-     Fetch and synchronize remote workflow statuses from GitHub Actions.
-
-\033[1;33m💡 SETUP TOKEN:\033[0m
-  # Windows (PowerShell/CMD):
-  $env:GH_TOKEN="..."  # PowerShell
-  set GH_TOKEN=...      # CMD
-
-  # Linux / macOS (Zsh/Bash):
-  export GH_TOKEN="..."
-
-\033[1;31m⚠️  NOTE:\033[0m 'sync' requires a GitHub remote and GH_TOKEN/DEEP_TOKEN.
-      Without these, all operations remain local-only.
-"""
-
 
 def run(args) -> None:
     """Execute the ``pipeline`` command."""
@@ -76,6 +39,15 @@ def run(args) -> None:
         pipeline_run = runner.create_run(sha)
         print_info(f"🚀 Triggering pipeline run locally: {pipeline_run.run_id}")
         runner.run_pipeline(pipeline_run)
+        for job in pipeline_run.jobs:
+            print(f"  {job.name}: {job.status} ({job.duration:.1f}s)")
+            if job.status == "failed":
+                print(job.output.rstrip())
+        if not pipeline_run.jobs:
+            print_info("No jobs configured. Add them to .deepci.yml.")
+        if pipeline_run.status != "success":
+            print_error(f"Pipeline complete. Status: {pipeline_run.status.upper()}")
+            raise DeepCLIException(1)
         print_success(f"Pipeline complete. Status: {pipeline_run.status.upper()}")
 
     elif cmd == "status":
@@ -87,7 +59,7 @@ def run(args) -> None:
             if not runs:
                 print_error("No pipeline runs found.")
                 raise DeepCLIException(1)
-            r = runs[-1]
+            r = runs[0]
             run_id = r.run_id
             match = [r]
         else:
@@ -112,7 +84,8 @@ def run(args) -> None:
             job_col = Color.GREEN if job.status == "success" else (Color.RED if job.status == "failed" else Color.DIM)
             print(f"  - {job.name:20} [{Color.wrap(job_col, job.status.upper()):18}] {job.duration:.2f}s")
             if job.status == "failed" and job.output:
-                print(f"    Error: {job.output[:150]}...")
+                for line in job.output.rstrip().splitlines()[-20:]:
+                    print(f"    {line}")
         print("")
 
     elif cmd == "list":

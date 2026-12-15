@@ -23,6 +23,17 @@ from pathlib import Path
 
 import pytest
 
+from deep.storage import odb
+from deep.storage.odb import has_object as object_exists, read_raw as read_raw_object
+
+
+def hash_object(data, obj_type="blob"):
+    return odb.object_sha(obj_type, data)
+
+
+def write_object(objects_dir, data, obj_type="blob"):
+    return odb.write_raw(objects_dir, obj_type, data)
+
 
 # ═══════════════════════════════════════════════════════════════════
 # 1. PKT-LINE PROTOCOL TESTS
@@ -291,7 +302,6 @@ class TestPackfile:
     def test_unpack_to_store(self):
         """Test unpacking packfile to object store."""
         from deep.objects.packfile import build_pack, unpack_to_store
-        from deep.objects.hash_object import read_raw_object, hash_object
 
         objects = [
             ("blob", b"test content for unpack"),
@@ -317,45 +327,7 @@ class TestPackfile:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# 4. PACK INDEX TESTS
-# ═══════════════════════════════════════════════════════════════════
-
-class TestPackIndex:
-    """Test Git pack index v2 reader/writer."""
-
-    def test_create_and_read_index(self):
-        """Create an index and query it."""
-        from deep.objects.pack_index import PackIndex, PackIndexWriter
-
-        entries = [
-            ("a" * 40, 0, 12345),
-            ("b" * 40, 100, 67890),
-            ("c" * 40, 200, 11111),
-        ]
-        pack_sha = b"\x00" * 20
-
-        idx_data = PackIndexWriter.create(entries, pack_sha)
-
-        with tempfile.NamedTemporaryFile(suffix=".idx", delete=False) as f:
-            f.write(idx_data)
-            f.flush()
-
-            idx = PackIndex(Path(f.name))
-            assert idx.count == 3
-
-            assert idx.find_offset("a" * 40) == 0
-            assert idx.find_offset("b" * 40) == 100
-            assert idx.find_offset("c" * 40) == 200
-            assert idx.find_offset("d" * 40) is None
-
-            shas = idx.all_shas()
-            assert len(shas) == 3
-
-        Path(f.name).unlink(missing_ok=True)
-
-
-# ═══════════════════════════════════════════════════════════════════
-# 5. OBJECT STORE TESTS
+# 4. OBJECT STORE TESTS
 # ═══════════════════════════════════════════════════════════════════
 
 class TestObjectStore:
@@ -363,7 +335,6 @@ class TestObjectStore:
 
     def test_write_and_read_blob(self):
         """Write and read a blob object."""
-        from deep.objects.hash_object import write_object, read_raw_object, hash_object
 
         with tempfile.TemporaryDirectory() as tmpdir:
             objects_dir = Path(tmpdir) / "objects"
@@ -381,7 +352,6 @@ class TestObjectStore:
 
     def test_write_and_read_tree(self):
         """Write and read a tree object."""
-        from deep.objects.hash_object import write_object, read_raw_object
 
         with tempfile.TemporaryDirectory() as tmpdir:
             objects_dir = Path(tmpdir) / "objects"
@@ -402,7 +372,6 @@ class TestObjectStore:
 
     def test_write_and_read_commit(self):
         """Write and read a commit object."""
-        from deep.objects.hash_object import write_object, read_raw_object
 
         with tempfile.TemporaryDirectory() as tmpdir:
             objects_dir = Path(tmpdir) / "objects"
@@ -424,7 +393,6 @@ class TestObjectStore:
 
     def test_object_exists(self):
         """Test object existence check."""
-        from deep.objects.hash_object import write_object, object_exists
 
         with tempfile.TemporaryDirectory() as tmpdir:
             objects_dir = Path(tmpdir) / "objects"
@@ -436,7 +404,6 @@ class TestObjectStore:
 
     def test_hash_matches_git(self):
         """Verify our hashing produces same result as git would."""
-        from deep.objects.hash_object import hash_object
 
         # Git: echo -n "Hello" | git hash-object --stdin
         # Expected: "blob 5\0Hello" → SHA-1
@@ -449,7 +416,7 @@ class TestObjectStore:
 
     def test_corrupt_object_detected(self):
         """Corrupt object should be detected on read."""
-        from deep.objects.hash_object import write_object, read_raw_object
+        from deep.storage import odb
 
         with tempfile.TemporaryDirectory() as tmpdir:
             objects_dir = Path(tmpdir) / "objects"
@@ -458,15 +425,15 @@ class TestObjectStore:
             sha = write_object(objects_dir, b"original", "blob")
 
             # Corrupt the file
-            obj_path = objects_dir / sha[0:2] / sha[2:]
+            obj_path = odb.loose_path(objects_dir, sha)
             obj_path.write_bytes(zlib.compress(b"blob 7\x00corrupt"))
 
-            with pytest.raises(ValueError, match="hash mismatch"):
+            with pytest.raises(odb.ObjectCorruptError):
                 read_raw_object(objects_dir, sha)
 
 
 # ═══════════════════════════════════════════════════════════════════
-# 6. URL PARSING TESTS
+# 5. URL PARSING TESTS
 # ═══════════════════════════════════════════════════════════════════
 
 class TestURLParsing:
@@ -526,7 +493,7 @@ class TestURLParsing:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# 7. REF ADVERTISEMENT PARSING TESTS
+# 6. REF ADVERTISEMENT PARSING TESTS
 # ═══════════════════════════════════════════════════════════════════
 
 class TestRefAdvertisement:
@@ -576,46 +543,7 @@ class TestRefAdvertisement:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# 8. FSCK TESTS
-# ═══════════════════════════════════════════════════════════════════
-
-class TestFsck:
-    """Test object store integrity checking."""
-
-    def test_fsck_healthy_repo(self):
-        """Fsck on a healthy repo should return no errors."""
-        from deep.objects.fsck import fsck
-        from deep.objects.hash_object import write_object
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            objects_dir = Path(tmpdir) / "objects"
-            objects_dir.mkdir()
-
-            write_object(objects_dir, b"test content", "blob")
-            errors = fsck(objects_dir)
-            assert len(errors) == 0
-
-    def test_fsck_detects_corruption(self):
-        """Fsck should detect corrupted objects."""
-        from deep.objects.fsck import fsck
-        from deep.objects.hash_object import write_object
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            objects_dir = Path(tmpdir) / "objects"
-            objects_dir.mkdir()
-
-            sha = write_object(objects_dir, b"original", "blob")
-
-            # Corrupt it
-            obj_path = objects_dir / sha[0:2] / sha[2:]
-            obj_path.write_bytes(zlib.compress(b"blob 7\x00corrupt"))
-
-            errors = fsck(objects_dir)
-            assert any(e.severity == "error" for e in errors)
-
-
-# ═══════════════════════════════════════════════════════════════════
-# 9. COMMIT FORMAT TESTS
+# 7. COMMIT FORMAT TESTS
 # ═══════════════════════════════════════════════════════════════════
 
 class TestCommitFormat:
@@ -682,7 +610,6 @@ class TestCommitFormat:
     def test_commit_hash_matches_git_format(self):
         """Verify commit hashing produces correct SHA-1."""
         from deep.storage.objects import Commit
-        from deep.objects.hash_object import hash_object
 
         commit = Commit(
             tree_sha="a" * 40,
@@ -702,7 +629,7 @@ class TestCommitFormat:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# 10. AUTH TESTS
+# 8. AUTH TESTS
 # ═══════════════════════════════════════════════════════════════════
 
 class TestAuth:

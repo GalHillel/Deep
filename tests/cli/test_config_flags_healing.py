@@ -1,6 +1,4 @@
 import subprocess
-import os
-import shutil
 import pytest
 from pathlib import Path
 
@@ -29,7 +27,7 @@ def test_config_local_set_get(clean_env):
     subprocess.run(["deep", "config", "user.name", "Alice"], cwd=str(repo), check=True)
     
     # Get local config
-    res = subprocess.run(["deep", "config", "user.name"], cwd=str(repo), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "config", "user.name"], cwd=str(repo), capture_output=True, text=True, encoding="utf-8", check=True)
     assert res.stdout.strip() == "Alice"
     
     # Verify .deep/config content
@@ -48,7 +46,7 @@ def test_config_global_set_get(clean_env):
     subprocess.run(["deep", "config", "--global", "user.email", "alice@example.com"], cwd=str(repo), check=True)
     
     # Get global config
-    res = subprocess.run(["deep", "config", "--global", "user.email"], cwd=str(repo), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "config", "--global", "user.email"], cwd=str(repo), capture_output=True, text=True, encoding="utf-8", check=True)
     assert res.stdout.strip() == "alice@example.com"
     
     # Verify global config file
@@ -64,16 +62,16 @@ def test_config_fallback_and_override(clean_env):
     subprocess.run(["deep", "config", "--global", "core.editor", "vim"], cwd=str(repo), check=True)
     
     # Local should fallback to global
-    res = subprocess.run(["deep", "config", "core.editor"], cwd=str(repo), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "config", "core.editor"], cwd=str(repo), capture_output=True, text=True, encoding="utf-8", check=True)
     assert res.stdout.strip() == "vim"
     
     # Local override
     subprocess.run(["deep", "config", "core.editor", "nano"], cwd=str(repo), check=True)
-    res = subprocess.run(["deep", "config", "core.editor"], cwd=str(repo), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "config", "core.editor"], cwd=str(repo), capture_output=True, text=True, encoding="utf-8", check=True)
     assert res.stdout.strip() == "nano"
     
     # Global remains vim
-    res = subprocess.run(["deep", "config", "--global", "core.editor"], cwd=str(repo), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "config", "--global", "core.editor"], cwd=str(repo), capture_output=True, text=True, encoding="utf-8", check=True)
     assert res.stdout.strip() == "vim"
 
 def test_config_error_outside_repo(clean_env, tmp_path):
@@ -82,13 +80,13 @@ def test_config_error_outside_repo(clean_env, tmp_path):
     outside_dir.mkdir()
     
     # Local config should fail
-    res = subprocess.run(["deep", "config", "user.name", "Bob"], cwd=str(outside_dir), capture_output=True, text=True)
+    res = subprocess.run(["deep", "config", "user.name", "Bob"], cwd=str(outside_dir), capture_output=True, text=True, encoding="utf-8")
     assert res.returncode != 0
     assert "error" in res.stdout.lower() or "error" in res.stderr.lower()
     
     # Global config should still work
     subprocess.run(["deep", "config", "--global", "user.name", "GlobalBob"], cwd=str(outside_dir), check=True)
-    res = subprocess.run(["deep", "config", "--global", "user.name"], cwd=str(outside_dir), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "config", "--global", "user.name"], cwd=str(outside_dir), capture_output=True, text=True, encoding="utf-8", check=True)
     assert res.stdout.strip() == "GlobalBob"
 
 def test_config_key_not_found(clean_env):
@@ -96,5 +94,5 @@ def test_config_key_not_found(clean_env):
     subprocess.run(["deep", "init"], cwd=str(repo), check=True)
     
     # Non-existent key should exit with non-zero
-    res = subprocess.run(["deep", "config", "non.existent.key"], cwd=str(repo), capture_output=True, text=True)
+    res = subprocess.run(["deep", "config", "non.existent.key"], cwd=str(repo), capture_output=True, text=True, encoding="utf-8")
     assert res.returncode != 0

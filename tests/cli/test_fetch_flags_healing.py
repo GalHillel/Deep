@@ -1,8 +1,5 @@
 import subprocess
 import pytest
-from pathlib import Path
-import os
-import shutil
 
 def run_deep(repo_dir, args):
     """Run a deep command and return the result."""
@@ -10,7 +7,7 @@ def run_deep(repo_dir, args):
         ["deep"] + args,
         cwd=repo_dir,
         capture_output=True,
-        text=True
+        text=True, encoding="utf-8"
     )
     return result
 
@@ -84,5 +81,5 @@ def test_fetch_sha(repo_setup):
     assert "fetched" in res.stdout or "already exists" in res.stdout
     
     # Verify object exists in local
-    obj_path = local_dir / ".deep" / "objects" / sha[:2] / sha[2:]
-    assert obj_path.exists()
+    from deep.storage import odb
+    assert odb.has_object(local_dir / ".deep" / "objects", sha)

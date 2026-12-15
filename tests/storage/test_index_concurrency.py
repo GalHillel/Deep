@@ -14,16 +14,13 @@ import struct
 import hashlib
 from pathlib import Path
 
-import pytest
 
 from deep.storage.index import (
     DeepIndex,
     DeepIndexEntry,
     read_index,
-    read_index_no_lock,
     remove_from_index,
     add_to_index,
-    write_index_no_lock,
 )
 from deep.core.repository import init_repo
 
@@ -65,7 +62,6 @@ class TestIndexBasic:
 
     def test_binary_round_trip(self) -> None:
         """Test that DeepIndex binary serialization round-trips correctly."""
-        import hashlib
         idx = DeepIndex(entries={
             "foo.py": DeepIndexEntry(
                 path_hash=struct.unpack(">Q", hashlib.sha256(b"foo.py").digest()[:8])[0],

@@ -2,7 +2,6 @@ import pytest
 import requests
 import multiprocessing
 import time
-import shutil
 from deep.web.dashboard import start_dashboard
 from deep.core.repository import init_repo
 

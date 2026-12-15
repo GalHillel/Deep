@@ -1,12 +1,11 @@
 """Ultra stress test & final hardening (Phase 40)."""
 from pathlib import Path
-import subprocess, sys, os, json, time
+import subprocess, sys, os, json
 import pytest
 
 from deep.core.repository import DEEP_DIR
-from deep.core.refs import resolve_head, list_branches, list_tags
+from deep.core.refs import list_branches
 from deep.storage.txlog import TransactionLog
-from deep.core.telemetry import TelemetryCollector
 from deep.core.audit import AuditLog
 
 
@@ -65,7 +64,7 @@ def test_doctor_after_stress(stress_repo):
     subprocess.run([sys.executable, "-m", "deep.cli.main", "commit", "-m", "x"], cwd=repo, env=env, check=True)
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "doctor"],
-        cwd=repo, env=env, capture_output=True, text=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8"
     )
     assert result.returncode == 0
 
@@ -84,21 +83,3 @@ def test_telemetry_summary_after_stress(stress_repo):
     assert metrics_path.exists()
     data = json.loads(metrics_path.read_text())
     assert data["counters"].get("commit", 0) >= 10
-
-
-def test_ai_under_load(stress_repo):
-    """AI assistant works after many commits."""
-    repo, env = stress_repo
-    for i in range(5):
-        (repo / f"ai{i}.py").write_text(f"def func_{i}(): pass")
-        subprocess.run([sys.executable, "-m", "deep.cli.main", "add", f"ai{i}.py"],
-                       cwd=repo, env=env, check=True)
-        subprocess.run([sys.executable, "-m", "deep.cli.main", "commit", "-m", f"func {i}"],
-                       cwd=repo, env=env, check=True)
-
-    from deep.ai.assistant import DeepAI
-    ai = DeepAI(repo)
-    result = ai.suggest_commit_message()
-    assert result.suggestion_type == "commit_msg"
-    quality = ai.analyze_quality()
-    assert quality.suggestion_type == "quality"

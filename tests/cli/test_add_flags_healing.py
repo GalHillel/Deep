@@ -1,8 +1,5 @@
 import subprocess
-import os
-import shutil
 import pytest
-from pathlib import Path
 
 @pytest.fixture
 def clean_repo(tmp_path):
@@ -37,7 +34,7 @@ def test_add_all(clean_repo):
     subprocess.run(["deep", "add", "."], cwd=str(clean_repo), check=True)
     
     # Verify both are staged
-    res = subprocess.run(["deep", "commit", "-m", "add all"], cwd=str(clean_repo), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "commit", "-m", "add all"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8", check=True)
     assert "2 files" in res.stdout or "add all" in res.stdout
 
 def test_add_update_tracked_only(clean_repo):
@@ -87,7 +84,7 @@ def test_add_update_staged_deletion(clean_repo):
 
 def test_add_no_args_error(clean_repo):
     """Verify that 'deep add' without args errors out."""
-    res = subprocess.run(["deep", "add"], cwd=str(clean_repo), capture_output=True, text=True)
+    res = subprocess.run(["deep", "add"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8")
     assert res.returncode != 0
     assert "Nothing specified" in res.stderr
 

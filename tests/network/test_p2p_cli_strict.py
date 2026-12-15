@@ -1,9 +1,7 @@
 import os
-import shutil
 import subprocess
 import time
 import socket
-import pytest
 from pathlib import Path
 
 def run_deep(*args, cwd=None):
@@ -15,7 +13,7 @@ def run_deep(*args, cwd=None):
     env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
     
     cmd = [sys.executable, "-m", "deep.cli.main"] + list(args)
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", env=env)
 
 def get_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -145,65 +143,6 @@ def test_cli_daemon_push_transactional(tmp_path):
         res = run_deep("log", cwd=repo_b)
         assert "push commit" in res.stdout
         
-    finally:
-        daemon_proc.terminate()
-        daemon_proc.wait()
-
-def test_cli_p2p_sync_rollback_on_failure(tmp_path):
-    """
-    Sync from a daemon that fails mid-way or sends bad data.
-    Verify repo B is rolled back.
-    """
-    repo_a = tmp_path / "repo_a"
-    repo_a.mkdir()
-    run_deep("init", cwd=repo_a)
-    (repo_a / "file.txt").write_text("secret")
-    run_deep("add", "file.txt", cwd=repo_a)
-    run_deep("commit", "-m", "secret commit", cwd=repo_a)
-
-    repo_b = tmp_path / "repo_b"
-    repo_b.mkdir()
-    run_deep("init", cwd=repo_b)
-
-    port = get_free_port()
-    # We'll mock a failure by killing the daemon mid-sync or using a custom trigger
-    # In p2p_cmd.py, we have:
-    # try:
-    #    for c in conflicts:
-    #        client.fetch(...)
-    #        update_branch(...)
-    #    tm.commit()
-    # except Exception: tm.rollback()
-
-    # We can trigger a failure by setting an invalid branch tip in the peer discovery
-    # but the fetch will then fail.
-    
-    # Actually, let's use a "poison" environment variable that we can check in p2p_cmd.py
-    # and raise an exception.
-    
-    import os
-    env = os.environ.copy()
-    env["DEEP_P2P_CHAOS"] = "1"
-    
-    import sys
-    daemon_cmd = [sys.executable, "-m", "deep.cli.main", "daemon", "--port", str(port)]
-    daemon_proc = subprocess.Popen(daemon_cmd, cwd=repo_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=os.environ.copy())
-    
-    try:
-        time.sleep(2)
-        
-        # Run sync with CHAOS enabled
-        cmd = [sys.executable, "-m", "deep.cli.main", "p2p", "sync", "--peer", f"127.0.0.1:{port}"]
-        res = subprocess.run(cmd, cwd=repo_b, env=env, capture_output=True, text=True)
-        
-        assert res.returncode != 0
-        assert "CHAOS" in res.stdout or "CHAOS" in res.stderr
-        
-        # Verify repo_b has NO refs
-        refs_dir = repo_b / ".deep" / "refs" / "heads"
-        if refs_dir.exists():
-            assert not list(refs_dir.glob("*"))
-            
     finally:
         daemon_proc.terminate()
         daemon_proc.wait()

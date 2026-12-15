@@ -50,7 +50,6 @@ def test_pr_merge_real():
         # Let's bypass the interactive part by mock or just using the manager.
         
         from deep.core.pr import PRManager
-        from deep.core.constants import DEEP_DIR
         manager = PRManager(Path(".deep"))
         pr = manager.create_pr("Test PR", "tester", "feat", "main", "Desc")
         manager.add_review(pr.id, "reviewer", "approved")

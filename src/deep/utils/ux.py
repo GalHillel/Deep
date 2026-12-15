@@ -1,10 +1,7 @@
 """
 deep.utils.ux
 ~~~~~~~~~~~~
-GOD MODE UX Engine: Professional terminal formatting, progress bars, 
-and interactive CLI helpers.
-
-Consolidates color management and terminal UI components.
+Colours, progress bars, messages and the commit message editor.
 """
 
 import sys
@@ -14,10 +11,12 @@ import subprocess
 import tempfile
 from typing import List, Optional
 
+from deep._version import __version__
+
 
 class Color:
     """Helper class for ANSI colors, respects TTY and environment overrides."""
-    USE_COLOR = sys.stdout.isatty() or os.environ.get("FORCE_COLOR") == "1"
+    USE_COLOR = (not os.environ.get("NO_COLOR") and sys.stdout.isatty()) or os.environ.get("FORCE_COLOR") == "1"
 
     RED = "\033[91m"
     GREEN = "\033[92m"
@@ -47,7 +46,7 @@ class Color:
             return f"{color}{text}{cls.RESET}"
         return text
 
-DEEP_LOGO = "\033[1;34m⚓️ Deep\033[0m v1.0.0 - Next-generation Distributed VCS"
+DEEP_LOGO = f"\033[1;34m⚓️ Deep\033[0m {__version__} - Distributed version control that speaks Git"
 
 
 def print_error(message: str):
@@ -129,7 +128,7 @@ def prompt_for_editor(initial_text: str = "") -> str:
     if not sys.stdin.isatty():
         raise DeepCLIException("must provide a commit message (-m) or use --ai in non-interactive mode.")
 
-    editor = os.environ.get('EDITOR')
+    editor = os.environ.get('VISUAL') or os.environ.get('EDITOR')
     if not editor:
         editor = 'notepad' if os.name == 'nt' else 'nano'
 
@@ -145,7 +144,10 @@ def prompt_for_editor(initial_text: str = "") -> str:
             temp_path = tf.name
 
         # Spawn editor
-        subprocess.call([editor, temp_path])
+        import shlex
+        command = [editor] if os.path.exists(editor) else shlex.split(editor, posix=os.name != "nt")
+        if subprocess.call([part.strip('"') for part in command] + [temp_path]) != 0:
+            raise DeepCLIException(f"Deep: error: editor '{editor}' failed; nothing was committed.")
 
         # Read back
         with open(temp_path, 'r', encoding='utf-8') as f:

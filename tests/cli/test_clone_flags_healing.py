@@ -1,8 +1,7 @@
+from __future__ import annotations
+
 import subprocess
-import os
-import shutil
 import time
-import pytest
 from pathlib import Path
 from datetime import datetime, timezone as dt_timezone
 
@@ -81,7 +80,7 @@ def test_clone_depth(tmp_path):
     subprocess.run(["deep", "clone", str(repo_src), str(repo_dst), "--depth", "1"], check=True)
     
     # Verify only 1 commit in log
-    res = subprocess.run(["deep", "log", "--oneline"], cwd=str(repo_dst), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "log", "--oneline"], cwd=str(repo_dst), capture_output=True, text=True, encoding="utf-8", check=True)
     lines = res.stdout.strip().splitlines()
     assert len(lines) == 1
     assert "msg 2" in lines[0]
@@ -110,7 +109,7 @@ def test_clone_shallow_since(tmp_path):
     repo_dst = tmp_path / "since"
     subprocess.run(["deep", "clone", str(repo_src), str(repo_dst), "--shallow-since", cutoff], check=True)
     
-    res = subprocess.run(["deep", "log", "--oneline"], cwd=str(repo_dst), capture_output=True, text=True, check=True)
+    res = subprocess.run(["deep", "log", "--oneline"], cwd=str(repo_dst), capture_output=True, text=True, encoding="utf-8", check=True)
     lines = res.stdout.strip().splitlines()
     # It should only have 'second' commit
     assert len(lines) == 1

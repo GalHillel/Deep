@@ -1,7 +1,5 @@
-import os
 import subprocess
 import pytest
-from pathlib import Path
 
 def run_deep(repo_dir, args):
     """Run a deep command and return the output."""
@@ -9,7 +7,7 @@ def run_deep(repo_dir, args):
         ["deep"] + args,
         cwd=repo_dir,
         capture_output=True,
-        text=True
+        text=True, encoding="utf-8"
     )
     return result
 
@@ -71,7 +69,7 @@ def test_status_verbose(repo):
     
     res = run_deep(repo, ["status", "--verbose"])
     assert "Changes to be committed (diff):" in res.stdout
-    assert "diff --deep a/file.txt b/file.txt" in res.stdout
+    assert "diff --git a/file.txt b/file.txt" in res.stdout
     assert "+line 2" in res.stdout
 
 def test_status_clean(repo):

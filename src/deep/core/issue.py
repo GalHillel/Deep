@@ -8,11 +8,10 @@ Issues are stored as JSON files in .deep/issues/<id>.json
 from __future__ import annotations
 
 import json
-import time
 import datetime
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 @dataclass
 class Issue:

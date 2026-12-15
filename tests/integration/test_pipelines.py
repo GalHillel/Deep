@@ -4,7 +4,7 @@ import subprocess, sys, os, json
 import pytest
 
 from deep.core.repository import DEEP_DIR
-from deep.core.pipeline import PipelineRunner, PipelineRun, PipelineJob
+from deep.core.pipeline import PipelineRunner
 
 
 @pytest.fixture
@@ -59,14 +59,12 @@ def test_pipeline_execution(pipeline_repo):
 def test_pipeline_cli_list(pipeline_repo):
     repo, env = pipeline_repo
     # Trigger a run via CLI
-    subprocess.run(
-        [sys.executable, "-m", "deep.cli.main", "pipeline", "run"],
-        cwd=repo, env=env, check=True
-    )
+    run = subprocess.run([sys.executable, "-m", "deep.cli.main", "pipeline", "run"], cwd=repo, env=env)
+    assert run.returncode == 1  # one of the jobs fails
     
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "pipeline", "list"],
-        cwd=repo, env=env, capture_output=True, text=True, check=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", check=True
     )
     assert "run_" in result.stdout
 
@@ -74,15 +72,13 @@ def test_pipeline_cli_list(pipeline_repo):
 def test_pipeline_cli_status(pipeline_repo):
     repo, env = pipeline_repo
     # Trigger a run
-    subprocess.run(
-        [sys.executable, "-m", "deep.cli.main", "pipeline", "run"],
-        cwd=repo, env=env, check=True
-    )
+    run = subprocess.run([sys.executable, "-m", "deep.cli.main", "pipeline", "run"], cwd=repo, env=env)
+    assert run.returncode == 1  # one of the jobs fails
     
     # Get run ID from list
     list_res = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "pipeline", "list"],
-        cwd=repo, env=env, capture_output=True, text=True, check=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", check=True
     )
     run_id = None
     for line in list_res.stdout.splitlines():
@@ -94,7 +90,7 @@ def test_pipeline_cli_status(pipeline_repo):
     # Check status
     status_res = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "pipeline", "status", run_id],
-        cwd=repo, env=env, capture_output=True, text=True, check=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", check=True
     )
     assert run_id in status_res.stdout
     assert "test-success" in status_res.stdout

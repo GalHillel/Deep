@@ -1,5 +1,3 @@
-import pytest
-from pathlib import Path
 
 def test_rebase_conflict_and_abort(repo_factory):
     """Verify rebase conflict and abort."""

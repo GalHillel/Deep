@@ -6,20 +6,16 @@ Tests for the Deep Deep Distributed Daemon.
 
 from __future__ import annotations
 
-import asyncio
 import socket
 import os
 import sys
 from pathlib import Path
 
-import pytest
 
-from deep.storage.objects import Blob, read_object
+from deep.storage.objects import read_object
 from deep.storage.pack import create_pack
 from deep.core.repository import DEEP_DIR
-from deep.network.daemon import DeepDaemon
-from deep.network.protocol import encode_pkt, decode_pkt
-from deep.cli.main import main
+from deep.network.protocol import encode_pkt
 
 
 def get_free_port():
@@ -36,7 +32,7 @@ def test_daemon_handshake_sync(tmp_path):
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     os.chdir(repo_root)
-    # Using sys.executable -m deep.main to run the module directly
+    # Using sys.executable -m deep.cli.main to run the module directly
     subprocess.run([sys.executable, "-m", "deep.cli.main", "init"], check=True)
     
     port = get_free_port()
@@ -82,7 +78,6 @@ def test_daemon_push_sync(tmp_path):
     # Allow anonymous write for test simplicity
     from deep.core.user import UserManager
     from deep.core.access import AccessManager
-    from deep.core.repository import DEEP_DIR
     um = UserManager(server_root / DEEP_DIR)
     um.add_user("anonymous", "test-key", "anon@example.com")
     am = AccessManager(server_root / DEEP_DIR)
@@ -99,7 +94,7 @@ def test_daemon_push_sync(tmp_path):
     
     from deep.core.refs import resolve_head
     new_sha = resolve_head(client_root / DEEP_DIR)
-    from deep.storage.objects import Commit, read_object, Tree
+    from deep.storage.objects import Commit
     commit_obj = read_object(client_root / DEEP_DIR / "objects", new_sha)
     tree_sha = commit_obj.tree_sha
     tree_obj = read_object(client_root / DEEP_DIR / "objects", tree_sha)
@@ -144,21 +139,14 @@ def test_daemon_push_sync(tmp_path):
             s.sendall(encode_pkt(header))
             s.sendall(pack_data)
             
-            # Read response — may receive flush packets (0000) before the actual response
-            s.settimeout(5)
+            # Flush packets may come before the answer.
+            s.settimeout(60)
             all_data = b""
-            try:
-                while True:
-                    chunk = s.recv(4096)
-                    if not chunk:
-                        break
-                    all_data += chunk
-            except socket.timeout:
-                pass   # collected all available data
-            
-            # The response should contain the push acknowledgement somewhere
-            assert b"ok" in all_data or b"push" in all_data or len(all_data) > 0
-        
+            while b"ok" not in all_data:
+                chunk = s.recv(4096)
+                assert chunk, all_data
+                all_data += chunk
+
         # Verify server has the object
         server_obj = read_object(server_root / DEEP_DIR / "objects", new_sha)
         assert isinstance(server_obj, Commit)

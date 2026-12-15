@@ -5,7 +5,6 @@ import shutil
 import tempfile
 import random
 import string
-import threading
 from pathlib import Path
 from deep.core.repository import init_repo
 from deep.commands import add_cmd, commit_cmd, checkout_cmd, merge_cmd, reset_cmd

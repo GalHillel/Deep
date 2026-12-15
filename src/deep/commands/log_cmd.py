@@ -8,10 +8,9 @@ from __future__ import annotations
 from deep.core.errors import DeepCLIException
 
 import sys
-from pathlib import Path
 
 from deep.storage.objects import Commit, read_object
-from deep.core.refs import get_commit_decorations, log_history, resolve_head, resolve_revision
+from deep.core.refs import get_commit_decorations, log_history, resolve_commit
 from deep.core.constants import DEEP_DIR
 from deep.core.repository import find_repo
 from deep.utils.ux import Color
@@ -37,20 +36,14 @@ def run(args) -> None:  # type: ignore[no-untyped-def]
         rev = revisions[0]
         if ".." in rev:
             left, right = rev.split("..", 1)
-            left_sha = resolve_revision(dg_dir, left if left else "HEAD")
-            right_sha = resolve_revision(dg_dir, right if right else "HEAD")
-            if not left_sha or not right_sha:
-                print(f"Deep: error: Invalid revision range {rev}", file=sys.stderr)
-                raise DeepCLIException(1)
+            left_sha = resolve_commit(dg_dir, left or "HEAD")
+            right_sha = resolve_commit(dg_dir, right or "HEAD")
             
             # exclude ancestors of left_sha
             exclude_shas = set(log_history(dg_dir, left_sha))
             start_sha = right_sha
         else:
-            start_sha = resolve_revision(dg_dir, rev)
-            if not start_sha:
-                print(f"Deep: error: unknown revision {rev}", file=sys.stderr)
-                raise DeepCLIException(1)
+            start_sha = resolve_commit(dg_dir, rev)
 
     max_count = getattr(args, "max_count", None)
 
@@ -68,7 +61,8 @@ def run(args) -> None:  # type: ignore[no-untyped-def]
     if exclude_shas:
         shas = [s for s in shas if s not in exclude_shas]
     if not shas:
-        print("No commits yet.")
+        if not revisions:
+            print("No commits yet.")
         return
 
     if max_count is not None:

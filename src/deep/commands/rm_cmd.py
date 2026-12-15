@@ -1,103 +1,82 @@
 """
 deep.commands.rm_cmd
-~~~~~~~~~~~~~~~~~~~~~~~~~~
-``deep rm <file>`` command implementation.
-
-Removes a file from both the working directory and the index.
+~~~~~~~~~~~~~~~~~~~~
+Deep ``rm`` command implementation.
 """
 
 from __future__ import annotations
-from deep.core.errors import DeepCLIException
 
+import os
 import sys
 from pathlib import Path
+from typing import List
 
-from deep.storage.index import remove_multiple_from_index
 from deep.core.constants import DEEP_DIR
+from deep.core.errors import DeepCLIException
+from deep.core.refs import resolve_head
 from deep.core.repository import find_repo
+from deep.core.worktree import commit_files, entry_matches, lstat, remove_file
+from deep.storage.index import read_index_no_lock, remove_multiple_from_index
 from deep.storage.transaction import TransactionManager
 
 
-def run(args) -> None:  # type: ignore[no-untyped-def]
+def _fail(message: str) -> DeepCLIException:
+    print(f"Deep: error: {message}", file=sys.stderr)
+    return DeepCLIException(1)
+
+
+def run(args) -> None:
     """Execute the ``rm`` command."""
     try:
         repo_root = find_repo()
     except FileNotFoundError as exc:
-        print(f"Deep: error: {exc}", file=sys.stderr)
-        raise DeepCLIException(1)
+        raise _fail(str(exc))
 
     dg_dir = repo_root / DEEP_DIR
-    is_cached = getattr(args, "cached", False)
-    is_recursive = getattr(args, "recursive", False)
+    cached = getattr(args, "cached", False)
 
-    # 1. Expand paths and collect targeted tracked files
-    from deep.storage.index import read_index_no_lock
-    index = read_index_no_lock(dg_dir)
-    
-    paths_to_remove: list[str] = []
-    abs_paths_to_unlink: list[Path] = []
-    
-    for file_path_str in args.files:
-        path = Path(file_path_str).absolute()
-        try:
-            rel_path = path.relative_to(repo_root).as_posix()
-        except ValueError:
-            print(f"Deep: error: {file_path_str} is outside the repository.", file=sys.stderr)
-            raise DeepCLIException(1)
+    with TransactionManager(dg_dir) as tx:
+        index = read_index_no_lock(dg_dir)
+        selected: List[str] = []
+        for argument in args.files:
+            full = Path(os.path.abspath(argument))
+            try:
+                rel = full.relative_to(repo_root).as_posix()
+            except ValueError:
+                raise _fail(f"{argument} is outside the repository.")
+            if rel in index.entries:
+                selected.append(rel)
+                continue
+            below = [p for p in index.entries if rel == "." or p.startswith(rel + "/")]
+            if below and not getattr(args, "recursive", False):
+                raise _fail(f"'{rel}' is a directory (use -r to remove).")
+            if not below:
+                if full.is_file():
+                    raise _fail(f"'{rel}' is not tracked.")
+                raise _fail(f"'{rel}' did not match any files.")
+            selected += below
+        selected = sorted(set(selected))
 
-        if not path.exists():
-            # If path doesn't exist on disk, we can still remove it from the index if tracked
-            if rel_path in index.entries:
-                paths_to_remove.append(rel_path)
-            else:
-                print(f"Deep: error: '{rel_path}' did not match any files.", file=sys.stderr)
-                raise DeepCLIException(1)
-            continue
+        if not getattr(args, "force", False) and not cached:
+            head = commit_files(dg_dir / "objects", resolve_head(dg_dir))
+            unsaved = []
+            for path in selected:
+                entry = index.entries[path]
+                if lstat(repo_root / path) is None or entry.skip_worktree:
+                    continue
+                if (head.get(path) != (entry.mode, entry.content_hash)
+                        or not entry_matches(repo_root, path, entry, index)):
+                    unsaved.append(path)
+            if unsaved:
+                raise _fail("these files have changes that are not committed:\n"
+                            + "\n".join(f"  {p}" for p in unsaved)
+                            + "\nUse --cached to keep the files, or -f to delete them anyway.")
 
-        if path.is_file():
-            if rel_path not in index.entries:
-                print(f"Deep: error: '{rel_path}' is not tracked.", file=sys.stderr)
-                raise DeepCLIException(1)
-            paths_to_remove.append(rel_path)
-            if not is_cached:
-                abs_paths_to_unlink.append(path)
-        elif path.is_dir():
-            if not is_recursive:
-                print(f"Deep: error: '{rel_path}' is a directory (use -r to remove).", file=sys.stderr)
-                raise DeepCLIException(1)
-            
-            # Find all tracked files under this directory
-            prefix = f"{rel_path}/" if rel_path != "." else ""
-            found_any = False
-            for entry_path in index.entries:
-                if entry_path == rel_path or entry_path.startswith(prefix):
-                    paths_to_remove.append(entry_path)
-                    if not is_cached:
-                        abs_paths_to_unlink.append(repo_root / entry_path)
-                    found_any = True
-            
-            if not found_any:
-                print(f"Deep: error: '{rel_path}' did not match any tracked files.", file=sys.stderr)
-                raise DeepCLIException(1)
-
-    if not paths_to_remove:
-        return
-
-    # 2. Perform removals within a transaction
-    with TransactionManager(dg_dir) as tm:
-        tm.begin("rm", details=" ".join(args.files))
-        
-        # Batch index removal
-        remove_multiple_from_index(dg_dir, list(set(paths_to_remove)))
-        
-        # Disk removal
-        for p in set(abs_paths_to_unlink):
-            if p.exists() and p.is_file():
-                p.unlink()
-            # Note: We don't necessarily remove empty directories here, 
-            # mirroring Git behavior which mainly removes tracked files.
-            
-        for p in sorted(set(paths_to_remove)):
-            print(f"rm '{p}'")
-            
-        tm.commit()
+        tx.begin("rm", details=" ".join(args.files))
+        if not cached:
+            for path in selected:
+                remove_file(repo_root, path)
+        remove_multiple_from_index(dg_dir, selected)
+        tx.commit()
+    for path in selected:
+        print(f"rm '{path}'")

@@ -7,11 +7,9 @@ Phase 9: Measure performance of core operations.
 import time
 import shutil
 import os
-import pytest
 from pathlib import Path
 from deep.cli.main import main
 import tempfile
-import uuid
 import subprocess
 import sys
 
@@ -44,7 +42,7 @@ def run_benchmarks(root: Path):
     try:
         server_path = root / "server"
         setup_test_env(server_path)
-        print(f"Creating medium repo with 1000 files...")
+        print("Creating medium repo with 1000 files...")
         create_medium_repo(server_path, 1000)
         
         print("Starting daemon for clone benchmark...")
@@ -89,7 +87,6 @@ def run_benchmarks(root: Path):
         from deep.utils.logger import shutdown_logging
         shutdown_logging()
 
-@pytest.mark.benchmark
 def test_performance_benchmarks():
     with tempfile.TemporaryDirectory() as tmpdir:
         run_benchmarks(Path(tmpdir))

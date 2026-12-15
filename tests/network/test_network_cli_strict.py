@@ -1,8 +1,6 @@
 import os
 import subprocess
 import sys
-import shutil
-import pytest
 from pathlib import Path
 
 def run_deep(*args, cwd=None):
@@ -18,7 +16,7 @@ def run_deep(*args, cwd=None):
         [sys.executable, "-m", "deep.cli.main", *args],
         cwd=cwd,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         env=env
     )
 
@@ -90,8 +88,8 @@ def test_cli_fetch_success(tmp_path):
     assert remote_ref_path.read_text().strip() == sha_a2
     
     # Verify object exists in B
-    obj_path = repo_b / ".deep" / "objects" / sha_a2[:2] / sha_a2[2:]
-    assert obj_path.exists()
+    from deep.storage import odb
+    assert odb.has_object(repo_b / ".deep" / "objects", sha_a2)
 
 def test_cli_fetch_invalid_remote(tmp_path):
     """

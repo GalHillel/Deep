@@ -1,7 +1,4 @@
 import pytest
-import subprocess
-import os
-from pathlib import Path
 from deep.cli.main import main
 from deep.core.repository import init_repo
 from deep.core.refs import resolve_head, get_branch

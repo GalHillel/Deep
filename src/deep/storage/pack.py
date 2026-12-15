@@ -1,402 +1,590 @@
 """
-deep.core.pack
-~~~~~~~~~~~~~~~~~~~
-Packfile implementation for Deep.
+deep.storage.pack
+~~~~~~~~~~~~~~~~~
 
-A packfile stores multiple objects in a single file, optimized for 
-concurrency and storage efficiency using delta compression.
+Deep's storage packs: many objects in one file, delta-compressed.
+
+``pack-<id>.pack``
+    ``"PACK"``, version (u32), object count (u32), entries, SHA-1 trailer.
+    An entry is ``<kind: u8> <compressed size: u64>``, for deltas followed by
+    the 20-byte ID of the base, then the zlib stream. The payload is the
+    object's canonical bytes (``<type> <size>\\0<content>``) or a delta
+    between two canonical buffers.
+
+``pack-<id>.idx``
+    ``"DIDX"``, version (u32), 256-entry cumulative fan-out, sorted 20-byte
+    IDs, then the 8-byte offset of each.
+
+This is *not* Git's packfile format, which Deep only speaks on the wire (see
+:mod:`deep.objects.packfile`).
+
+Write protocol: a pack is written to a temporary file, synced, read back and
+verified object by object, and only then renamed into place. The index is
+renamed last, so a pack is visible only once it is complete.
 """
 
 from __future__ import annotations
-import os
-import sys
-import struct
-import zlib
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
 
-from deep.storage.objects import DeepObject, Blob, Tree, Commit, Tag, read_object, _deserialize
-from deep.storage.delta import create_delta
+import hashlib
+import io
+import os
+import struct
+import tempfile
+import threading
+import zlib
+from collections import OrderedDict
+from pathlib import Path
+from typing import BinaryIO, Callable, Dict, Iterable, List, Optional, Tuple, Union
+
+from deep.storage import odb
+from deep.storage.delta import DeltaIndex, apply_delta, create_delta
+from deep.utils.utils import AtomicWriter
 
 PACK_SIGNATURE = b"PACK"
 PACK_VERSION = 1
+IDX_SIGNATURE = b"DIDX"
+IDX_VERSION = 1
+
+_TYPE_IDS = {"blob": 1, "tree": 2, "commit": 3, "tag": 4, "chunk": 5, "chunked_blob": 6}
+_DELTA = 7
+_FANOUT = 8
+_SHA_TABLE = _FANOUT + 256 * 4
+
+DELTA_WINDOW = 10
+MAX_CHAIN_DEPTH = 10
+#: Transfers with more objects than this are stored as a pack.
+LOOSE_LIMIT = 100
+MAX_DELTA_INPUT = 4 * 1024 * 1024
+#: Upper bound for a single unpacked object; stops decompression bombs.
+MAX_OBJECT_SIZE = int(os.environ.get("DEEP_MAX_OBJECT_SIZE", str(1024 * 1024 * 1024)))
+
+
+class PackError(ValueError):
+    """A pack or pack index is malformed."""
+
+
+# ── Index ────────────────────────────────────────────────────────────
+
+class PackIndexTable:
+    """A parsed ``.idx``: binary search over a sorted table of IDs."""
+
+    __slots__ = ("count", "_fanout", "_shas", "_offsets")
+
+    def __init__(self, data: bytes) -> None:
+        if len(data) < _SHA_TABLE or data[:4] != IDX_SIGNATURE:
+            raise PackError("Invalid pack index")
+        self._fanout = struct.unpack_from(">256I", data, _FANOUT)
+        self.count = self._fanout[255]
+        offsets_at = _SHA_TABLE + self.count * 20
+        if len(data) < offsets_at + self.count * 8:
+            raise PackError("Truncated pack index")
+        self._shas = data[_SHA_TABLE:offsets_at]
+        self._offsets = data[offsets_at:offsets_at + self.count * 8]
+
+    def sha_at(self, i: int) -> str:
+        return self._shas[i * 20:i * 20 + 20].hex()
+
+    def _lower_bound(self, key: bytes) -> int:
+        first = key[0]
+        lo = self._fanout[first - 1] if first else 0
+        hi = self._fanout[first]
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self._shas[mid * 20:mid * 20 + 20] < key:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def find(self, sha: str) -> Optional[int]:
+        key = bytes.fromhex(sha)
+        i = self._lower_bound(key)
+        if i < self.count and self._shas[i * 20:i * 20 + 20] == key:
+            return struct.unpack_from(">Q", self._offsets, i * 8)[0]
+        return None
+
+    def find_by_prefix(self, prefix: str) -> List[str]:
+        i = self._lower_bound(bytes.fromhex(prefix.ljust(40, "0")))
+        found = []
+        while i < self.count and self.sha_at(i).startswith(prefix):
+            found.append(self.sha_at(i))
+            i += 1
+        return found
+
+    def shas(self) -> List[str]:
+        return [self.sha_at(i) for i in range(self.count)]
+
+
+def build_index(offsets: Dict[str, int]) -> bytes:
+    """Serialise a fan-out index for ``{sha: offset}``."""
+    shas = sorted(offsets)
+    fanout = [0] * 256
+    for sha in shas:
+        fanout[int(sha[:2], 16)] += 1
+    for i in range(1, 256):
+        fanout[i] += fanout[i - 1]
+    return b"".join([
+        IDX_SIGNATURE, struct.pack(">I", IDX_VERSION),
+        struct.pack(">256I", *fanout),
+        bytes.fromhex("".join(shas)),
+        struct.pack(f">{len(shas)}Q", *(offsets[s] for s in shas)),
+    ])
+
+
+# ── Reading ──────────────────────────────────────────────────────────
+
+def _inflate(data: bytes) -> bytes:
+    d = zlib.decompressobj()
+    out = d.decompress(data, MAX_OBJECT_SIZE + 1)
+    if len(out) > MAX_OBJECT_SIZE:
+        raise PackError(f"Pack entry exceeds maximum allowed size of {MAX_OBJECT_SIZE} bytes")
+    if not d.eof:
+        raise PackError("Corrupt pack entry: truncated zlib stream")
+    return out
+
+
+def _read_entry(f: BinaryIO, offset: int) -> Tuple[Optional[str], bytes]:
+    """Return ``(base_sha or None, payload)`` for the entry at ``offset``."""
+    f.seek(offset)
+    header = f.read(9)
+    if len(header) != 9:
+        raise PackError("Truncated pack entry")
+    kind, size = struct.unpack(">BQ", header)
+    base = f.read(20).hex() if kind == _DELTA else None
+    data = f.read(size)
+    if len(data) != size:
+        raise PackError("Truncated pack entry")
+    try:
+        return base, _inflate(data)
+    except zlib.error as exc:
+        raise PackError(f"Corrupt pack entry: {exc}") from None
+
+
+class PackStore:
+    """All packs of one object directory, with their indexes in memory.
+
+    Pack data is opened per read rather than mapped: Windows cannot delete a
+    mapped file, and ``gc`` has to be able to retire old packs.
+    """
+
+    _BASE_CACHE_BYTES = 16 * 1024 * 1024
+
+    def __init__(self, objects_dir: Path) -> None:
+        self.objects_dir = objects_dir
+        self.pack_dir = objects_dir / "pack"
+        self._lock = threading.RLock()
+        self._tables: Dict[str, PackIndexTable] = {}
+        self._stamp: Optional[tuple] = None
+        self._bases: "OrderedDict[str, bytes]" = OrderedDict()
+        self._bases_size = 0
+
+    def refresh(self) -> bool:
+        """Re-scan the pack directory. Returns True if anything changed."""
+        stamp = []
+        try:
+            with os.scandir(self.pack_dir) as it:
+                for e in it:
+                    if e.name.startswith("pack-") and e.name.endswith(".idx"):
+                        st = e.stat()
+                        stamp.append((e.name, st.st_size, st.st_mtime_ns))
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        key = tuple(sorted(stamp))
+        with self._lock:
+            if key == self._stamp:
+                return False
+            tables: Dict[str, PackIndexTable] = {}
+            for name, _, _ in key:
+                pack_id = name[len("pack-"):-len(".idx")]
+                if not self.pack_path(pack_id).exists():
+                    continue
+                try:
+                    tables[pack_id] = PackIndexTable((self.pack_dir / name).read_bytes())
+                except (PackError, OSError):
+                    continue
+            self._tables, self._stamp = tables, key
+            self._bases.clear()
+            self._bases_size = 0
+            return True
+
+    def pack_ids(self) -> List[str]:
+        self.refresh()
+        return sorted(self._tables)
+
+    def table(self, pack_id: str) -> PackIndexTable:
+        return self._tables[pack_id]
+
+    def pack_path(self, pack_id: str) -> Path:
+        return self.pack_dir / f"pack-{pack_id}.pack"
+
+    def _lookup(self, sha: str) -> Optional[Tuple[str, int]]:
+        for pack_id, table in list(self._tables.items()):
+            offset = table.find(sha)
+            if offset is not None:
+                return pack_id, offset
+        return None
+
+    def find(self, sha: str) -> Optional[Tuple[str, int]]:
+        """``(pack id, offset)`` of an object, or None."""
+        hit = self._lookup(sha)
+        if hit is None and self.refresh():
+            hit = self._lookup(sha)
+        return hit
+
+    def all_shas(self) -> List[str]:
+        self.refresh()
+        seen: Dict[str, None] = {}
+        for table in list(self._tables.values()):
+            seen.update(dict.fromkeys(table.shas()))
+        return list(seen)
+
+    def find_by_prefix(self, prefix: str) -> List[str]:
+        self.refresh()
+        found: List[str] = []
+        for table in list(self._tables.values()):
+            found.extend(table.find_by_prefix(prefix))
+        return found
+
+    def _remember_base(self, sha: str, raw: bytes) -> None:
+        if len(raw) > self._BASE_CACHE_BYTES // 4:
+            return
+        with self._lock:
+            if sha in self._bases:
+                return
+            self._bases[sha] = raw
+            self._bases_size += len(raw)
+            while self._bases_size > self._BASE_CACHE_BYTES:
+                _, old = self._bases.popitem(last=False)
+                self._bases_size -= len(old)
+
+    def read_serialized(self, sha: str) -> Optional[bytes]:
+        """Verified canonical bytes of a packed object, or None if not packed."""
+        while True:
+            hit = self.find(sha)
+            if hit is None:
+                return None
+            try:
+                return self._materialize(sha, *hit)
+            except FileNotFoundError:
+                # A concurrent gc replaced the pack between lookup and open.
+                if not self.refresh():
+                    raise
+
+    def _materialize(self, sha: str, pack_id: str, offset: int) -> bytes:
+        table = self._tables.get(pack_id)
+        deltas: List[bytes] = []
+        visited = {sha}
+        with open(self.pack_path(pack_id), "rb") as f:
+            while True:
+                base, payload = _read_entry(f, offset)
+                if base is None:
+                    raw = payload
+                    break
+                deltas.append(payload)
+                if base in visited:
+                    raise PackError(f"Cyclic delta chain at {base}")
+                visited.add(base)
+                cached = self._bases.get(base)
+                if cached is not None:
+                    raw = cached
+                    break
+                base_offset = table.find(base) if table is not None else None
+                if base_offset is None:
+                    raw = odb.read_serialized(self.objects_dir, base)
+                    break
+                offset = base_offset
+        for payload in reversed(deltas):
+            raw = apply_delta(raw, payload)
+        if hashlib.sha1(raw).hexdigest() != sha:
+            raise odb.ObjectCorruptError(
+                f"Corrupt object {sha} in pack-{pack_id} (hash mismatch).")
+        self._remember_base(sha, raw)
+        return raw
+
+
+_stores: Dict[str, PackStore] = {}
+_stores_lock = threading.Lock()
+
+
+def get_pack_store(objects_dir: Path) -> PackStore:
+    """Shared :class:`PackStore` for an object directory."""
+    key = os.path.abspath(str(objects_dir))
+    with _stores_lock:
+        store = _stores.get(key)
+        if store is None:
+            store = _stores[key] = PackStore(Path(objects_dir))
+        return store
+
+
+class PackReader:
+    """Object-level view of a repository's packs."""
+
+    def __init__(self, dg_dir: Path):
+        self.dg_dir = dg_dir
+        self.pack_dir = dg_dir / "objects" / "pack"
+        self._store = get_pack_store(dg_dir / "objects")
+
+    def get_object(self, sha: str):
+        """Return the parsed object, or None if it is not in any pack."""
+        raw = self._store.read_serialized(sha)
+        if raw is None:
+            return None
+        from deep.storage.objects import parse_object
+        return parse_object(*odb.decode(raw))
+
+    def get_all_shas(self) -> List[str]:
+        return self._store.all_shas()
+
+
+# ── Writing ──────────────────────────────────────────────────────────
+
+def _plan(objects_dir: Path, shas: Iterable[str],
+          hints: Dict[str, str]) -> List[Tuple[str, str, int, str]]:
+    """Entry order: by type, then path, then largest first."""
+    order = []
+    for sha in dict.fromkeys(shas):
+        obj_type, content = odb.read_raw(objects_dir, sha)
+        order.append((obj_type, hints.get(sha, ""), -len(content), sha))
+    order.sort()
+    return order
+
+
+def _best_delta(raw: bytes, window: List[list]) -> Tuple[Optional[str], bytes, int]:
+    """Smallest acceptable delta against the window: ``(base, delta, depth)``."""
+    best: Tuple[Optional[str], bytes, int] = (None, b"", 0)
+    if not 64 <= len(raw) <= MAX_DELTA_INPUT:
+        return best
+    budget = len(raw) // 2
+    for entry in reversed(window):
+        base_sha, base_raw, depth, index = entry
+        if depth >= MAX_CHAIN_DEPTH or not len(raw) // 2 <= len(base_raw) <= len(raw) * 4:
+            continue
+        if index is None:
+            index = entry[3] = DeltaIndex(base_raw)
+        delta = create_delta(base_raw, raw, index, max_size=budget)
+        if delta:
+            best = (base_sha, delta, depth + 1)
+            budget = len(delta) - 1
+            if len(delta) < 64:
+                break
+    return best
+
+
+def _write_entries(f: BinaryIO, objects_dir: Path, order) -> Tuple[Dict[str, int], str]:
+    """Write a complete pack stream; return ``(offsets, pack id)``."""
+    digest = hashlib.sha1()
+    position = 0
+
+    def emit(data: bytes) -> None:
+        nonlocal position
+        f.write(data)
+        digest.update(data)
+        position += len(data)
+
+    emit(PACK_SIGNATURE + struct.pack(">II", PACK_VERSION, len(order)))
+    offsets: Dict[str, int] = {}
+    window: List[list] = []  # [sha, raw, chain depth, lazily built DeltaIndex]
+    window_type = None
+
+    for obj_type, _, _, sha in order:
+        if obj_type != window_type:
+            window, window_type = [], obj_type
+        raw = odb.read_serialized(objects_dir, sha)
+        offsets[sha] = position
+        base_sha, delta, depth = _best_delta(raw, window)
+        if base_sha is not None:
+            body = zlib.compress(delta)
+            emit(struct.pack(">BQ", _DELTA, len(body)) + bytes.fromhex(base_sha))
+        else:
+            body = zlib.compress(raw)
+            emit(struct.pack(">BQ", _TYPE_IDS.get(obj_type, 0), len(body)))
+        emit(body)
+        if len(raw) <= MAX_DELTA_INPUT:
+            window.append([sha, raw, depth, None])
+            if len(window) > DELTA_WINDOW:
+                window.pop(0)
+
+    trailer = digest.digest()
+    f.write(trailer)
+    digest.update(trailer)
+    return offsets, digest.hexdigest()
+
+
+def _write_plain(f: BinaryIO, count: int, raws: Iterable[bytes]) -> Tuple[Dict[str, int], str]:
+    """Write objects without deltas, one at a time."""
+    digest = hashlib.sha1()
+    position = 0
+    offsets: Dict[str, int] = {}
+
+    def emit(data: bytes) -> None:
+        nonlocal position
+        f.write(data)
+        digest.update(data)
+        position += len(data)
+
+    emit(PACK_SIGNATURE + struct.pack(">II", PACK_VERSION, count))
+    for raw in raws:
+        offsets[hashlib.sha1(raw).hexdigest()] = position
+        body = zlib.compress(raw)
+        emit(struct.pack(">BQ", _TYPE_IDS.get(odb.decode(raw)[0], 0), len(body)))
+        emit(body)
+        count -= 1
+    if count:
+        raise PackError("Wrong number of objects for pack")
+    trailer = digest.digest()
+    emit(trailer)
+    return offsets, digest.hexdigest()
+
+
+def _verify_entries(f: BinaryIO, offsets: Dict[str, int]) -> None:
+    """Read every object back from a new pack and check its hash."""
+    cache: "OrderedDict[str, bytes]" = OrderedDict()
+
+    def load(sha: str, depth: int = 0) -> bytes:
+        if sha in cache:
+            return cache[sha]
+        if depth > MAX_CHAIN_DEPTH:
+            raise PackError("Delta chain too deep")
+        base, payload = _read_entry(f, offsets[sha])
+        raw = payload if base is None else apply_delta(load(base, depth + 1), payload)
+        if hashlib.sha1(raw).hexdigest() != sha:
+            raise PackError(f"Verification of new pack failed for {sha}")
+        cache[sha] = raw
+        while len(cache) > 4 * DELTA_WINDOW:
+            cache.popitem(last=False)
+        return raw
+
+    for sha in offsets:
+        load(sha)
+
 
 class PackWriter:
-    """Create a new packfile from a list of SHAs."""
+    """Create a new pack from a list of object IDs."""
+
     def __init__(self, dg_dir: Path):
         self.dg_dir = dg_dir
         self.objects_dir = dg_dir / "objects"
-        self.pack_dir = dg_dir / "objects" / "pack"
+        self.pack_dir = self.objects_dir / "pack"
         self.pack_dir.mkdir(parents=True, exist_ok=True)
 
-    def create_pack(self, shas: List[str]) -> Tuple[str, str]:
-        """Write reachable objects into a new .pack file, using delta compression."""
-        from deep.storage.delta import create_delta
-        
-        # 1. Gather object metadata for heuristic sorting
-        # (type, size, name_hint, sha)
-        entries: List[Tuple[str, int, str, str]] = []
-        for sha in shas:
-            obj = read_object(self.objects_dir, sha)
-            # Find a name hint if it's a blob/tree
-            # For simplicity, we just use the sha or type for now.
-            entries.append((obj.OBJ_TYPE, len(obj.serialize_content()), sha, sha))
-            
-        # Group by type, then size
-        entries.sort(key=lambda x: (x[0], x[1]))
-        
-        data = bytearray()
-        data.extend(PACK_SIGNATURE)
-        data.extend(struct.pack(">I", PACK_VERSION))
-        data.extend(struct.pack(">I", len(shas)))
-        
-        offsets: Dict[str, int] = {}
-        window: List[Tuple[str, bytes]] = [] # (sha, raw_content)
-        WINDOW_SIZE = 10
-        
-        for o_type, o_size, o_name, sha in entries:
-            offsets[sha] = len(data)
-            obj = read_object(self.objects_dir, sha)
-            raw = obj.full_serialize()
-            
-            best_base_sha = None
-            best_delta = None
-            
-            # 2. Try to find a delta in the window
-            for base_sha, base_raw in window:
-                # Basic heuristic: only delta if size is somewhat similar
-                if abs(len(base_raw) - len(raw)) < len(raw) // 2:
-                    delta = create_delta(base_raw, raw)
-                    if len(delta) < len(raw) * 0.7: # Only if > 30% savings
-                        if best_delta is None or len(delta) < len(best_delta):
-                            best_delta = delta
-                            best_base_sha = base_sha
-            
-            # 3. Write object (either as delta or base)
-            if best_delta:
-                # Type ID 7 is 'delta' in our pack format
-                compressed = zlib.compress(best_delta)
-                data.extend(struct.pack(">BQ", 7, len(compressed)))
-                # For delta objects, we must also specify the base
-                # Simplified: Include base SHA after the header
-                data.extend(bytes.fromhex(best_base_sha))
-                data.extend(compressed)
-            else:
-                type_map = {"blob": 1, "tree": 2, "commit": 3, "tag": 4, "chunk": 5, "chunked_blob": 6}
-                type_id = type_map.get(o_type, 0)
-                compressed = zlib.compress(raw)
-                data.extend(struct.pack(">BQ", type_id, len(compressed)))
-                data.extend(compressed)
-                
-            # 4. Update window
-            window.append((sha, raw))
-            if len(window) > WINDOW_SIZE:
-                window.pop(0)
-                
-        # Append SHA-1 trailer
-        import hashlib
-        trailer = hashlib.sha1(bytes(data)).digest()
-        data.extend(trailer)
-        
-        pack_sha = hashlib.sha1(data).hexdigest()
-        pack_path = self.pack_dir / f"pack-{pack_sha}.pack"
-        pack_path.write_bytes(data)
-        
-        idx_data = self._create_idx(offsets)
-        idx_sha = hashlib.sha1(idx_data).hexdigest()
-        idx_path = self.pack_dir / f"pack-{pack_sha}.idx"
-        idx_path.write_bytes(idx_data)
-        
-        return pack_sha, idx_sha
+    def create_pack(self, shas: Iterable[str],
+                    path_hints: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
+        """Pack the given objects and return ``(pack id, index checksum)``.
 
-    def _create_idx(self, offsets: Dict[str, int]) -> bytes:
-        """Create a fanout index for the packfile."""
-        # Simple Index: 4B signature, 4B version, 256*4B fanout, SHAs, Offsets
-        idx = bytearray(b"DIDX") # Deep Index
-        idx.extend(struct.pack(">I", 1))
-        
-        # Sorted SHAs
-        sorted_shas = sorted(offsets.keys())
-        
-        # 256 Fanout Table: fanout[i] = count of SHAs whose first byte <= i
-        # This is a cumulative histogram.
-        fanout = [0] * 256
-        for sha in sorted_shas:
-            first_byte = int(sha[:2], 16)
-            fanout[first_byte] += 1
-        
-        # Convert counts to cumulative sums
-        for i in range(1, 256):
-            fanout[i] += fanout[i - 1]
-        
-        for count in fanout:
-            idx.extend(struct.pack(">I", count))
-            
-        # Write SHAs (20B each)
-        for sha in sorted_shas:
-            idx.extend(bytes.fromhex(sha))
-            
-        # Write Offsets (8B each)
-        for sha in sorted_shas:
-            idx.extend(struct.pack(">Q", offsets[sha]))
-            
-        return bytes(idx)
+        ``path_hints`` maps blob/tree IDs to the path they were found at.
+        Versions of one file then become neighbours in the delta window,
+        which is where nearly all of the compression comes from.
 
-class PackReader:
-    """Read objects from packfiles."""
-    def __init__(self, dg_dir: Path):
-        self.dg_dir = dg_dir
-        self.pack_dir = dg_dir / "objects" / "pack"
-        self._packs: Dict[str, Tuple[Path, Path]] = {} # pack_sha -> (pack_path, idx_path)
-        self._load_packs()
+        Raises if any object is missing or fails verification; nothing is
+        left behind in that case.
+        """
+        order = _plan(self.objects_dir, shas, path_hints or {})
+        return self._publish(lambda f: _write_entries(f, self.objects_dir, order))
 
-    def _load_packs(self):
-        if not self.pack_dir.exists():
-            return
-        for f in self.pack_dir.glob("*.idx"):
-            pack_sha = f.stem[5:] # remove 'pack-'
-            pack_path = f.with_suffix(".pack")
+    def add_objects(self, count: int, raws: Iterable[bytes]) -> str:
+        """Store received objects, given as canonical bytes, in a new pack.
+
+        They are not delta-compressed against each other; ``deep repack``
+        does that. Returns the pack ID.
+        """
+        return self._publish(lambda f: _write_plain(f, count, raws))[0]
+
+    def _publish(self, write: Callable[[BinaryIO], Tuple[Dict[str, int], str]]) -> Tuple[str, str]:
+        fd, tmp_name = tempfile.mkstemp(dir=str(self.pack_dir),
+                                        prefix=f".tmp_deep_{os.getpid()}_")
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w+b") as f:
+                offsets, pack_id = write(f)
+                f.flush()
+                os.fsync(f.fileno())
+                _verify_entries(f, offsets)
+            pack_path = self.pack_dir / f"pack-{pack_id}.pack"
             if pack_path.exists():
-                self._packs[pack_sha] = (pack_path, f)
-
-    def get_object(self, sha: str) -> Optional[DeepObject]:
-        for p_sha, (p_path, i_path) in self._packs.items():
-            offset = self._find_offset(i_path, sha)
-            if offset is not None:
-                return self._read_at(p_path, offset)
-        return None
-
-    def get_all_shas(self) -> List[str]:
-        """Return a list of all SHAs stored in all packfiles."""
-        all_shas = []
-        for p_sha, (p_path, i_path) in self._packs.items():
-            data = i_path.read_bytes()
-            if data[:4] != b"DIDX": continue
-            # Total count is at fanout[255], which is at offset 8 + 255*4 = 1028
-            total_count = struct.unpack(">I", data[1028:1032])[0]
-            sha_start = 1032
-            for i in range(total_count):
-                pos = sha_start + i * 20
-                sha_bytes = data[pos : pos + 20]
-                all_shas.append(sha_bytes.hex())
-        return all_shas
-
-    def _find_offset(self, idx_path: Path, sha: str) -> Optional[int]:
-        data = idx_path.read_bytes()
-        if data[:4] != b"DIDX": return None
-        
-        first_byte = int(sha[:2], 16)
-        # Fanout table starts at offset 8 (signature + version)
-        # Each fanout entry is 4B
-        fanout_pos = 8 + first_byte * 4
-        
-        end_idx = struct.unpack(">I", data[fanout_pos:fanout_pos+4])[0]
-        start_idx = 0 if first_byte == 0 else struct.unpack(">I", data[fanout_pos-4:fanout_pos])[0]
-        
-        # SHAs are at 8 + 256*4 = 1032
-        sha_start = 1032
-        sha_bytes = bytes.fromhex(sha)
-        
-        # Binary search in [start_idx, end_idx)
-        import bisect
-        # For simplicity, let's just do a scan in the range
-        for i in range(start_idx, end_idx):
-            pos = sha_start + i * 20
-            if data[pos : pos + 20] == sha_bytes:
-                # Offsets are after SHAs
-                # total_count is at fanout[255]
-                total_count = struct.unpack(">I", data[1028:1032])[0]
-                offset_start = sha_start + total_count * 20
-                off_pos = offset_start + i * 8
-                return struct.unpack(">Q", data[off_pos : off_pos + 8])[0]
-        return None
-
-    def _read_at(self, pack_path: Path, offset: int) -> DeepObject:
-        from deep.storage.objects import Blob, Tree, Commit, Tag, DeltaObject, Chunk, ChunkedBlob
-        with open(pack_path, "rb") as f:
-            f.seek(offset)
-            # Header starts with type_id (1B) and compressed_size (8B)
-            type_id, comp_size = struct.unpack(">BQ", f.read(9))
-            
-            if type_id == 7: # In-pack Delta
-                base_sha_bytes = f.read(20)
-                base_sha = base_sha_bytes.hex()
-                compressed = f.read(comp_size)
-                delta_payload = zlib.decompress(compressed)
-                
-                from deep.storage.delta import apply_delta
-                base_obj = self.get_object(base_sha)
-                if not base_obj:
-                    # Try loose objects if not in pack
-                    base_obj = read_object(self.dg_dir / "objects", base_sha)
-                
-                base_content = base_obj.serialize_content()
-                # Apply delta to the content. Note: create_delta works on full_serialize()
-                # but we'll adapt to whatever the delta creation used.
-                # In create_pack, I used raw = obj.full_serialize().
-                # So the delta translates base_full -> target_full.
-                target_full = apply_delta(base_obj.full_serialize(), delta_payload)
-                obj_type, content = _deserialize(target_full)
+                tmp.unlink()
             else:
-                compressed = f.read(comp_size)
-                raw = zlib.decompress(compressed)
-                obj_type, content = _deserialize(raw)
-            
-            # Instantiate correct object
-            if obj_type == "blob": return Blob(data=content)
-            if obj_type == "tree": return Tree.from_content(content)
-            if obj_type == "commit": return Commit.from_content(content)
-            if obj_type == "tag": return Tag.from_content(content)
-            if obj_type == "delta": return DeltaObject.from_content(content)
-            if obj_type == "chunk": return Chunk(data=content)
-            if obj_type == "chunked_blob": return ChunkedBlob.from_content(content)
-            raise ValueError(f"Unknown object type in pack: {obj_type}")
+                os.replace(tmp, pack_path)
+        except BaseException:
+            if tmp.exists():
+                tmp.unlink()
+            raise
+
+        idx = build_index(offsets)
+        with AtomicWriter(self.pack_dir / f"pack-{pack_id}.idx") as aw:
+            aw.write(idx)
+        get_pack_store(self.objects_dir).refresh()
+        return pack_id, hashlib.sha1(idx).hexdigest()
+
+
+def store_objects(objects_dir: Path, count: int, raws: Iterable[bytes]) -> int:
+    """Store received objects: a few as loose files, many as one pack."""
+    if count > LOOSE_LIMIT:
+        PackWriter(objects_dir.parent).add_objects(count, raws)
+    else:
+        for raw in list(raws):  # complete and valid before anything is written
+            odb.write_serialized(objects_dir, raw)
+    return count
 
 
 def create_pack(objects_dir: Path, shas: List[str]) -> bytes:
-    """Compatibility wrapper: Create a pack and return its raw bytes."""
-    dg_dir = objects_dir.parent
-    writer = PackWriter(dg_dir)
-    pack_sha, _ = writer.create_pack(shas)
-    return (dg_dir / "objects" / "pack" / f"pack-{pack_sha}.pack").read_bytes()
+    """Build a pack in memory and return its bytes, for the Deep protocol.
 
-
-from concurrent.futures import ThreadPoolExecutor
-
-from deep.utils.utils import AtomicWriter, DeepError
-
-def unpack(stream_or_data: "Union[bytes, BinaryIO]", objects_dir: Path) -> int:
-    """Extract objects from pack data and write them as loose objects.
-    
-    Supports both raw bytes and file-like objects for streaming.
+    Nothing is added to the repository's own pack directory.
     """
-    import hashlib
-    import io
+    buf = io.BytesIO()
+    _write_entries(buf, objects_dir, _plan(objects_dir, shas, {}))
+    return buf.getvalue()
 
-    class _StreamWrapper:
-        def __init__(self, s: Union[bytes, BinaryIO]):
-            self.s = io.BytesIO(s) if isinstance(s, bytes) else s
-            self.hasher = hashlib.sha1()
-            self.total_read = 0
 
-        def read(self, n: int, hash_it: bool = True) -> bytes:
-            data = self.s.read(n)
-            if len(data) < n:
-                raise ValueError("Unexpected end of pack stream")
-            if hash_it:
-                self.hasher.update(data)
-            self.total_read += n
-            return data
+def unpack(stream_or_data: Union[bytes, BinaryIO], objects_dir: Path) -> int:
+    """Store the objects of a received pack and return their number.
 
-        def get_hash(self) -> bytes:
-            return self.hasher.digest()
+    The whole stream is parsed and its trailer verified before anything is
+    written, so a truncated or tampered pack leaves no objects behind.
+    """
+    if isinstance(stream_or_data, (bytes, bytearray)):
+        stream: BinaryIO = io.BytesIO(stream_or_data)
+    else:
+        stream = stream_or_data
+    digest = hashlib.sha1()
 
-    sw = _StreamWrapper(stream_or_data)
+    def read(n: int, hashed: bool = True) -> bytes:
+        data = stream.read(n)
+        while len(data) < n:
+            more = stream.read(n - len(data))
+            if not more:
+                raise PackError("Unexpected end of pack stream")
+            data += more
+        if hashed:
+            digest.update(data)
+        return data
 
-    # 1. Read and validate header
-    signature = sw.read(4)
-    if signature != PACK_SIGNATURE:
-        raise ValueError("Invalid packfile signature")
-    
-    version_bytes = sw.read(4)
-    version = struct.unpack(">I", version_bytes)[0]
-    
-    count_bytes = sw.read(4)
-    count = struct.unpack(">I", count_bytes)[0]
-    
-    shas_to_write = []
-    local_cache = {} # sha -> full_serialize result
+    if read(4) != PACK_SIGNATURE:
+        raise PackError("Invalid packfile signature")
+    version, count = struct.unpack(">II", read(8))
+    if version != PACK_VERSION:
+        raise PackError(f"Unsupported pack version {version}")
 
-    for i in range(count):
-        # 2. Read entry header: type_id (1B) and compressed_size (8B)
-        header = sw.read(9)
-        type_id, comp_size = struct.unpack(">BQ", header)
-        
-        base_sha = None
-        if type_id == 7:
-            # 2.1 Read 20-byte base SHA for deltas
-            base_sha_bytes = sw.read(20)
-            base_sha = base_sha_bytes.hex()
-        
-        # 3. Read compressed data in chunks to avoid memory spikes
-        # Stream decompression to prevent memory exhaustion / zip bombs
-        MAX_OBJECT_SIZE = 50 * 1024 * 1024 # 50MB
-        comp_left = comp_size
-        chunk_size = 64 * 1024
-        decompressor = zlib.decompressobj()
-        raw_chunks = []
-        compressed_chunks = []
-        raw_size = 0
-        hasher = hashlib.sha1()
+    objects: Dict[str, bytes] = {}
+    for _ in range(count):
+        kind, size = struct.unpack(">BQ", read(9))
+        base = read(20).hex() if kind == _DELTA else None
+        if size > MAX_OBJECT_SIZE:
+            raise PackError(
+                f"Pack entry exceeds maximum allowed size of {MAX_OBJECT_SIZE} bytes")
         try:
-            while comp_left > 0:
-                to_read = min(comp_left, chunk_size)
-                chunk = sw.read(to_read)
-                compressed_chunks.append(chunk)
-                comp_left -= len(chunk)
-                uncompressed_chunk = decompressor.decompress(chunk)
-                raw_size += len(uncompressed_chunk)
-                if raw_size > MAX_OBJECT_SIZE:
-                    raise ValueError(f"Pack entry exceeds maximum allowed size of {MAX_OBJECT_SIZE} bytes")
-                hasher.update(uncompressed_chunk)
-                raw_chunks.append(uncompressed_chunk)
-
-            uncompressed_chunk = decompressor.flush()
-            raw_size += len(uncompressed_chunk)
-            if raw_size > MAX_OBJECT_SIZE:
-                raise ValueError(f"Pack entry exceeds maximum allowed size of {MAX_OBJECT_SIZE} bytes")
-            hasher.update(uncompressed_chunk)
-            raw_chunks.append(uncompressed_chunk)
-
-            uncompressed = b"".join(raw_chunks)
-            if type_id == 7:
-                # Resolve delta: base_full -> target_full
-                from deep.storage.delta import apply_delta
-                
-                # Check local cache first (for objects in the same pack)
-                if base_sha in local_cache:
-                    base_full = local_cache[base_sha]
-                else:
-                    # Fallback to loose/stored objects
-                    base_obj = read_object(objects_dir.parent, base_sha)
-                    base_full = base_obj.full_serialize()
-                
-                uncompressed = apply_delta(base_full, uncompressed)
-                # Re-calculate hash and re-compress for loose storage
-                hasher = hashlib.sha1()
-                hasher.update(uncompressed)
-                sha = hasher.hexdigest()
-                compressed = zlib.compress(uncompressed)
-            else:
-                sha = hasher.hexdigest()
-                compressed = b"".join(compressed_chunks)
-            
-            # Always update local cache for future deltas in this pack
-            local_cache[sha] = uncompressed
+            raw = _inflate(read(size))
         except zlib.error:
-            raise ValueError("Corrupt pack entry: zlib decompression failed")
-        
-        shas_to_write.append((sha, compressed))
+            raise PackError("Corrupt pack entry: zlib decompression failed") from None
+        if base is not None:
+            source = objects.get(base)
+            if source is None:
+                source = odb.read_serialized(objects_dir, base)
+            raw = apply_delta(source, raw)
+        odb.decode(raw)
+        objects[hashlib.sha1(raw).hexdigest()] = raw
 
-    # 4. Validate trailer (next 20 bytes - NOT hashed into the content hash)
-    computed_trailer = sw.get_hash()
-    actual_trailer = sw.read(20, hash_it=False)
-    if computed_trailer != actual_trailer:
-        raise ValueError("trailer SHA-1 mismatch")
+    if digest.digest() != read(20, hashed=False):
+        raise PackError("trailer SHA-1 mismatch")
 
-    def write_one(sha: str, comp: bytes):
-        dest = objects_dir / sha[:2] / sha[2:]
-        if dest.exists():
-            return
-            
-        with AtomicWriter(dest) as aw:
-            aw.write(comp)
-
-    # Parallelize writing loose objects
-    if shas_to_write:
-        max_workers = min(os.cpu_count() or 4, len(shas_to_write))
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            list(executor.map(lambda item: write_one(*item), shas_to_write))
-                
-    return count
-
+    return store_objects(objects_dir, count, objects.values())

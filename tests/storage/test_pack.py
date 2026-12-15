@@ -6,7 +6,6 @@ Tests for binary packfile creation and extraction.
 
 from __future__ import annotations
 
-import struct
 from pathlib import Path
 
 import pytest

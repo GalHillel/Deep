@@ -1,9 +1,7 @@
 import os
-import shutil
 import time
 import subprocess
 from pathlib import Path
-import pytest
 
 def run_deep(*args, cwd=None):
     """Run a deep command and return the result."""
@@ -14,7 +12,7 @@ def run_deep(*args, cwd=None):
     env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
     
     cmd = [sys.executable, "-m", "deep.cli.main"] + list(args)
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", env=env)
 
 def test_cli_repack_safe(tmp_path):
     """

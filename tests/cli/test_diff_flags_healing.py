@@ -7,7 +7,7 @@ def run_deep(repo_dir, args):
         ["deep"] + args,
         cwd=repo_dir,
         capture_output=True,
-        text=True
+        text=True, encoding="utf-8"
     )
     return result
 
@@ -35,7 +35,7 @@ def test_diff_basic(repo):
     assert "+v2" in res.stdout
     assert "-v1" in res.stdout
     
-    assert "+++ b/f2.txt" in res.stdout
+    assert "f2.txt" not in res.stdout  # untracked files are not part of a diff
 
 def test_diff_cached(repo):
     """Test diff --cached (Index vs HEAD)."""
@@ -75,5 +75,5 @@ def test_diff_stat(repo):
     
     res = run_deep(repo, ["diff", "--stat"])
     assert "f1.txt" in res.stdout
-    assert "f2.txt" in res.stdout
-    assert "files changed" in res.stdout
+    assert "f2.txt" not in res.stdout  # untracked
+    assert "1 file changed, 1 insertion(+), 1 deletion(-)" in res.stdout

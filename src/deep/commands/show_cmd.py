@@ -1,25 +1,25 @@
 """
 deep.commands.show_cmd
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Deep ``show`` command implementation.
-Shows commit metadata and the diff of the changes.
+~~~~~~~~~~~~~~~~~~~~~~
+``deep show``: an object with, for commits, the changes it made.
 """
 
 from __future__ import annotations
-from deep.core.errors import DeepCLIException
 
 import sys
 from pathlib import Path
 
-from deep.storage.objects import Commit, read_object, Tree, Tag
-from deep.core.refs import resolve_revision
 from deep.core.constants import DEEP_DIR
+from deep.core.diff import print_changes, tree_changes
+from deep.core.errors import DeepCLIException
+from deep.core.refs import resolve_revision
 from deep.core.repository import find_repo
-from deep.utils.ux import Color
+from deep.storage.objects import Blob, Commit, Tag, Tree, read_object
 from deep.utils.utils import format_date
+from deep.utils.ux import Color
 
 
-def run(args) -> None:  # type: ignore[no-untyped-def]
+def run(args) -> None:
     """Execute the ``show`` command."""
     try:
         repo_root = find_repo()
@@ -28,71 +28,44 @@ def run(args) -> None:  # type: ignore[no-untyped-def]
         raise DeepCLIException(1)
 
     dg_dir = repo_root / DEEP_DIR
-    objects_dir = dg_dir / "objects"
-    
-    obj_name = getattr(args, "object", "HEAD")
-    sha = resolve_revision(dg_dir, obj_name)
-    
+    name = getattr(args, "object", "HEAD")
+    sha = resolve_revision(dg_dir, name)
     if not sha:
-        print(f"Deep: error: object '{obj_name}' not found", file=sys.stderr)
+        print(f"Deep: error: object '{name}' not found", file=sys.stderr)
         raise DeepCLIException(1)
-        
-    obj = read_object(objects_dir, sha)
-    
-    if isinstance(obj, Commit):
-        # 1. Print Commit Metadata (like log)
+    show_object(dg_dir, sha)
+
+
+def show_object(dg_dir: Path, sha: str) -> None:
+    obj = read_object(dg_dir / "objects", sha)
+    if isinstance(obj, Tag):
+        print(Color.wrap(Color.YELLOW, f"tag {obj.tag_name}"))
+        print(f"Tagger: {obj.tagger}")
+        print(f"Date:   {format_date(obj.timestamp, obj.timezone)}")
+        print(f"\n{obj.message.rstrip()}\n")
+        show_object(dg_dir, obj.target_sha)
+    elif isinstance(obj, Commit):
         print(Color.wrap(Color.YELLOW, f"commit {sha}"))
+        if len(obj.parent_shas) > 1:
+            print(f"Merge: {' '.join(p[:7] for p in obj.parent_shas)}")
         print(f"{Color.wrap(Color.BOLD, 'Author:')} {obj.author}")
-        date_str = format_date(obj.timestamp, obj.timezone)
-        print(f"{Color.wrap(Color.BOLD, 'Date:')}   {date_str}")
-        print()
+        print(f"{Color.wrap(Color.BOLD, 'Date:')}   {format_date(obj.timestamp, obj.timezone)}\n")
         for line in obj.message.splitlines():
             print(f"    {line}")
         print()
-        
-        # 2. Show Diff against first parent (or empty if first commit)
-        from deep.core.diff import diff_trees
-        if obj.parent_shas:
-            parent_sha = obj.parent_shas[0]
-            diffs = diff_trees(dg_dir, parent_sha, sha)
-            _render_diffs(diffs)
+        parent = obj.parent_shas[0] if obj.parent_shas else None
+        print_changes(tree_changes(dg_dir, parent, sha))
+    elif isinstance(obj, Tree):
+        print(Color.wrap(Color.YELLOW, f"tree {sha}") + "\n")
+        for entry in obj.entries:
+            print(entry.name + ("/" if entry.mode.lstrip("0") == "40000" else ""))
+    elif isinstance(obj, Blob):
+        sys.stdout.flush()
+        out = getattr(sys.stdout, "buffer", None)
+        if out is not None:
+            out.write(obj.data)
+            out.flush()
         else:
-            # First commit: diff against empty tree
-            # Collect all files in this commit's tree and show them as additions
-            from deep.core.diff import _get_tree_entries_recursive, diff_blobs
-            tree_files = _get_tree_entries_recursive(dg_dir / "objects", obj.tree_sha)
-            diffs = []
-            for path in sorted(tree_files.keys()):
-                res = diff_blobs(dg_dir / "objects", None, tree_files[path], path)
-                if res:
-                    diffs.append((path, res))
-            _render_diffs(diffs)
-    elif isinstance(obj, Tag):
-        print(f"tag {obj.tag_name}")
-        print(f"Tagger: {obj.tagger}")
-        print(f"Date:   {format_date(obj.timestamp, obj.timezone)}")
-        print()
-        print(obj.message)
-        print()
-        # Optionally show the object it points to
+            sys.stdout.write(obj.data.decode("utf-8", "replace"))
     else:
-        # Just show raw type/content for other objects
-        print(f"object {sha}")
-        print(f"type: {obj.get_type()}")
-
-
-def _render_diffs(diffs: list[tuple[str, str]]) -> None:
-    """Render diff output with colors."""
-    for rel_path, diff_text in diffs:
-        print(f"\033[1;36mdiff --deep a/{rel_path} b/{rel_path}\033[0m")
-        for line in diff_text.splitlines():
-            if line.startswith("+++") or line.startswith("---"):
-                print(f"\033[1;36m{line}\033[0m")
-            elif line.startswith("+"):
-                print(f"\033[32m{line}\033[0m")
-            elif line.startswith("-"):
-                print(f"\033[31m{line}\033[0m")
-            elif line.startswith("@@"):
-                print(f"\033[33m{line}\033[0m")
-            else:
-                print(line)
+        print(f"object {sha}\ntype: {obj.OBJ_TYPE}")

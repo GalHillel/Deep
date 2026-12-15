@@ -1,8 +1,5 @@
 import subprocess
-import os
-import shutil
 import pytest
-from pathlib import Path
 
 @pytest.fixture
 def clean_repo(tmp_path):
@@ -80,7 +77,7 @@ def test_rm_dir_without_recursive_flag(clean_repo):
     (d1 / "f1.txt").write_text("1")
     subprocess.run(["deep", "add", "."], cwd=str(clean_repo), check=True)
     
-    res = subprocess.run(["deep", "rm", "dir1"], cwd=str(clean_repo), capture_output=True, text=True)
+    res = subprocess.run(["deep", "rm", "dir1"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8")
     assert res.returncode != 0
     assert "directory" in res.stderr
 
@@ -89,6 +86,6 @@ def test_rm_untracked_file_error(clean_repo):
     f1 = clean_repo / "untracked.txt"
     f1.write_text("hi")
     
-    res = subprocess.run(["deep", "rm", "untracked.txt"], cwd=str(clean_repo), capture_output=True, text=True)
+    res = subprocess.run(["deep", "rm", "untracked.txt"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8")
     assert res.returncode != 0
     assert "not tracked" in res.stderr

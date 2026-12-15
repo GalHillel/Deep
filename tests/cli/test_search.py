@@ -1,9 +1,8 @@
 """Tests for historical search (Phase 46)."""
 from pathlib import Path
-import subprocess, sys, os, json
+import subprocess, sys, os
 import pytest
 
-from deep.core.repository import DEEP_DIR
 
 
 @pytest.fixture
@@ -36,8 +35,7 @@ def test_search_history_hits(search_repo):
     args = argparse.Namespace(query="search", pattern=None)
     f = io.StringIO()
     with contextlib.redirect_stdout(f):
-        with pytest.raises(SystemExit):
-            search_cmd.run(args)
+        search_cmd.run(args)
     
     out = f.getvalue()
     assert "a.txt" in out
@@ -55,17 +53,3 @@ def test_search_history_no_hits(search_repo):
     
     out = f.getvalue()
     assert "No matches found" in out
-
-
-def test_semantic_blame(search_repo):
-    from deep.core.blame import semantic_blame
-    repo, env = search_repo
-    dg_dir = repo / DEEP_DIR
-    
-    # Add a function
-    (repo / "code.py").write_text("def my_func():\n    pass")
-    subprocess.run([sys.executable, "-m", "deep.cli.main", "add", "code.py"], cwd=repo, env=env, check=True)
-    subprocess.run([sys.executable, "-m", "deep.cli.main", "commit", "-m", "add func"], cwd=repo, env=env, check=True)
-    
-    authors = semantic_blame(dg_dir, "code.py")
-    assert "my_func" in authors

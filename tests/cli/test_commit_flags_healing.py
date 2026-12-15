@@ -1,5 +1,4 @@
 import subprocess
-import os
 import pytest
 from pathlib import Path
 
@@ -34,7 +33,7 @@ def test_commit_all_flag(tmp_repo_with_init):
     subprocess.run(["deep", "commit", "-a", "-m", "commit all"], cwd=str(repo_dir), check=True)
     
     # 4. Verify result
-    from deep.storage.objects import read_object, Commit
+    from deep.storage.objects import read_object
     from deep.core.repository import _get_tree_files
     dg_dir = tmp_repo_with_init
     head_sha = get_head_sha(repo_dir)
@@ -57,7 +56,7 @@ def test_commit_allow_empty(tmp_repo_with_init):
     sha1 = get_head_sha(repo_dir)
     
     # Try empty commit without flag (should fail)
-    res = subprocess.run(["deep", "commit", "-m", "empty"], cwd=str(repo_dir), capture_output=True, text=True)
+    res = subprocess.run(["deep", "commit", "-m", "empty"], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8")
     assert res.returncode != 0
     assert "No changes to commit" in res.stdout or "nothing to commit" in res.stderr
     
@@ -94,7 +93,7 @@ def test_commit_amend(tmp_repo_with_init):
     assert c3_sha != c2_sha
     
     # 4. Verify C3 parents. C3 should have C1 as parent (same as C2).
-    from deep.storage.objects import read_object, Commit
+    from deep.storage.objects import read_object
     dg_dir = tmp_repo_with_init
     commit3 = read_object(dg_dir / "objects", c3_sha)
     assert c1_sha in commit3.parent_shas
@@ -118,7 +117,7 @@ def test_commit_sign_flag(tmp_repo_with_init):
 def test_commit_amend_empty_fail(tmp_repo_with_init):
     """Verify deep commit --amend fails on empty repo."""
     repo_dir = tmp_repo_with_init.parent
-    res = subprocess.run(["deep", "commit", "--amend", "-m", "fail"], cwd=str(repo_dir), capture_output=True, text=True)
+    res = subprocess.run(["deep", "commit", "--amend", "-m", "fail"], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8")
     assert res.returncode != 0
     assert "nothing to amend" in res.stderr.lower()
 

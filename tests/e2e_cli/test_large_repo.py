@@ -1,6 +1,5 @@
 import pytest
 import os
-from pathlib import Path
 
 @pytest.mark.slow
 def test_large_repo_scaling(repo_factory):

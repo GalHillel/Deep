@@ -1,20 +1,21 @@
 """
 deep.commands.diff_cmd
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~
 ``deep diff`` command implementation.
 """
 
 from __future__ import annotations
-from deep.core.errors import DeepCLIException
 
 import sys
-from pathlib import Path
 
-from deep.core.diff import diff_working_tree
-from deep.core.repository import find_repo, DEEP_DIR
+from deep.core.constants import DEEP_DIR
+from deep.core.diff import index_changes, print_changes, print_stat, tree_changes, working_tree_changes
+from deep.core.errors import DeepCLIException, DeepError
+from deep.core.refs import find_merge_base, resolve_commit
+from deep.core.repository import find_repo
 
 
-def run(args) -> None:  # type: ignore[no-untyped_def]
+def run(args) -> None:
     """Execute the ``diff`` command."""
     try:
         repo_root = find_repo()
@@ -23,84 +24,31 @@ def run(args) -> None:  # type: ignore[no-untyped_def]
         raise DeepCLIException(1)
 
     dg_dir = repo_root / DEEP_DIR
-    from deep.core.refs import resolve_revision
-    from deep.core.diff import diff_trees, diff_working_tree
-    
-    # Handle revisions from args
-    revisions = getattr(args, "revisions", [])
+    revisions = list(getattr(args, "revisions", None) or [])
     cached = getattr(args, "cached", False)
-    
-    if len(revisions) >= 2:
-        rev1 = resolve_revision(dg_dir, revisions[0])
-        rev2 = resolve_revision(dg_dir, revisions[1])
-        if not rev1 or not rev2:
-            print(f"Deep: error: Invalid revisions {revisions}", file=sys.stderr)
-            raise DeepCLIException(1)
-        diffs = diff_trees(dg_dir, rev1, rev2)
-    elif len(revisions) == 1:
-        rev1 = resolve_revision(dg_dir, revisions[0])
-        if not rev1:
-            print(f"Deep: error: Invalid revision {revisions[0]}", file=sys.stderr)
-            raise DeepCLIException(1)
-        # diff <rev> is rev vs working tree
-        from deep.core.diff import diff_commit_vs_working_tree
-        diffs = diff_commit_vs_working_tree(repo_root, rev1)
+    merge_base = False
+    if len(revisions) == 1 and ".." in revisions[0]:
+        separator = "..." if "..." in revisions[0] else ".."
+        merge_base = separator == "..."
+        revisions = [r or "HEAD" for r in revisions[0].split(separator, 1)]
+    if len(revisions) > 2 or (cached and revisions):
+        print("Deep: error: give at most two revisions, and none with --cached", file=sys.stderr)
+        raise DeepCLIException(1)
+    try:
+        commits = [resolve_commit(dg_dir, r) for r in revisions]
+    except DeepError as exc:
+        print(f"Deep: error: Invalid revision: {exc}", file=sys.stderr)
+        raise DeepCLIException(1)
+
+    if len(commits) == 2:
+        base = (find_merge_base(dg_dir, *commits) if merge_base else commits[0]) or commits[0]
+        changes = tree_changes(dg_dir, base, commits[1])
     elif cached:
-        from deep.core.diff import diff_index_vs_head
-        diffs = diff_index_vs_head(repo_root)
+        changes = index_changes(repo_root)
     else:
-        diffs = diff_working_tree(repo_root)
+        changes = working_tree_changes(repo_root, commits[0] if commits else None)
 
-    stat = getattr(args, "stat", False)
-    if stat:
-        _print_diff_stat(diffs)
-        return
-
-    for rel_path, diff_text in diffs:
-        print(f"\033[1;36mdiff --deep a/{rel_path} b/{rel_path}\033[0m")
-        # Coloured output for diff lines.
-        for line in diff_text.splitlines():
-            if line.startswith("+++") or line.startswith("---"):
-                print(f"\033[1;36m{line}\033[0m") # cyan bold
-            elif line.startswith("+"):
-                print(f"\033[32m{line}\033[0m") # green
-            elif line.startswith("-"):
-                print(f"\033[31m{line}\033[0m") # red
-            elif line.startswith("@@"):
-                print(f"\033[33m{line}\033[0m") # yellow
-            else:
-                print(line)
-
-
-def _print_diff_stat(diffs: list[tuple[str, str]]) -> None:
-    """Print a summary of changes per file and a total summary."""
-    total_files = len(diffs)
-    total_ins = 0
-    total_del = 0
-    
-    for rel_path, diff_text in diffs:
-        ins = 0
-        dele = 0
-        for line in diff_text.splitlines():
-            if line.startswith("+") and not line.startswith("+++"):
-                ins += 1
-            elif line.startswith("-") and not line.startswith("---"):
-                dele += 1
-        
-        total_ins += ins
-        total_del += dele
-        
-        # Simple bar representation
-        combined = ins + dele
-        if combined > 0:
-            plus = "+" * ins
-            minus = "-" * dele
-            print(f" {rel_path:<40} | {combined:>3} {plus}{minus}")
-        else:
-            print(f" {rel_path:<40} |   0")
-
-    files_label = "file changed" if total_files == 1 else "files changed"
-    ins_label = "insertion(+)" if total_ins == 1 else "insertions(+)"
-    del_label = "deletion(-)" if total_del == 1 else "deletions(-)"
-    
-    print(f"\n {total_files} {files_label}, {total_ins} {ins_label}, {total_del} {del_label}")
+    if getattr(args, "stat", False):
+        print_stat(changes)
+    else:
+        print_changes(changes)

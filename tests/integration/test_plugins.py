@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import pytest
 from deep.cli.main import main
 from deep.core.repository import DEEP_DIR
 
@@ -82,3 +81,19 @@ __plugin_manager__.register_hook("post-commit", post_hook)
     log_content = log_file.read_text()
     assert "PRE: test-hook" in log_content
     assert "POST: " in log_content # Should have a short SHA
+
+
+def test_example_plugin(tmp_path: Path, monkeypatch, capsys):
+    """The plugin in examples/ works as it is."""
+    monkeypatch.chdir(tmp_path)
+    main(["init"])
+    plugins = tmp_path / DEEP_DIR / "plugins"
+    plugins.mkdir(exist_ok=True)
+    example = Path(__file__).parents[2] / "examples" / "plugins" / "standup.py"
+    (plugins / "standup.py").write_bytes(example.read_bytes())
+    (tmp_path / "a.txt").write_text("a")
+    main(["add", "a.txt"])
+    main(["commit", "-m", "Write the report"])
+    assert "Ready for standup: Write the report" in capsys.readouterr().out
+    main(["standup", "3"])
+    assert capsys.readouterr().out == "- Write the report\n"

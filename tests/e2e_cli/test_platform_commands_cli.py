@@ -1,4 +1,3 @@
-import pytest
 
 def test_auth_and_user(repo_factory):
     """Test auth and user commands by registering and capturing tokens."""

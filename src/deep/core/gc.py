@@ -1,7 +1,19 @@
 """
 deep.core.gc
-~~~~~~~~~~~~~~~~~
-Mark-and-sweep garbage collection for Deep.
+~~~~~~~~~~~~
+
+Finds objects still in use, packs them, and quarantines the rest.
+
+Rules that keep data safe:
+
+* Everything a user can still reach counts as used: branches, tags, remote
+  branches, HEAD, stashes, the index, a merge in progress, ORIG_HEAD, and
+  unfinished transactions.
+* If a used object is missing or damaged, nothing is removed.
+* A new pack is read back and verified before any other copy is deleted.
+* Unused objects move to ``.deep/quarantine`` for 14 days, and only once they
+  are older than ``prune_expire``, because a running command may have written
+  them before it updates a ref.
 """
 
 from __future__ import annotations
@@ -10,214 +22,207 @@ import os
 import shutil
 import time
 from pathlib import Path
-from typing import Set
+from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
-from deep.storage.objects import Commit, Tree, Tag, read_object
-from deep.core.refs import list_branches, get_branch, list_tags, get_tag, resolve_head
+from deep.core.config import get_promisor_remote
 from deep.core.constants import DEEP_DIR
+from deep.core.errors import DeepError
+from deep.core.locks import RepositoryLock
+from deep.core.refs import all_ref_shas, is_valid_sha, resolve_head
+from deep.core.repository import read_pseudo_ref
 from deep.core.stash import get_stash_list
+from deep.storage import odb
+from deep.storage.index import read_index
+from deep.storage.objects import Reachable, walk_reachable
+from deep.storage.pack import PackWriter, get_pack_store
+from deep.storage.txlog import TransactionLog
+
+QUARANTINE_DAYS = 14
+
+
+def root_objects(dg_dir: Path) -> Dict[str, str]:
+    """Every object something points to: ``{sha: what points to it}``."""
+    roots: Dict[str, str] = {}
+
+    def add(sha: Optional[str], source: str) -> None:
+        if sha and is_valid_sha(sha):
+            roots.setdefault(sha, source)
+
+    for name, sha in all_ref_shas(dg_dir).items():
+        add(sha, name)
+    add(resolve_head(dg_dir), "HEAD")
+    for name in ("MERGE_HEAD", "ORIG_HEAD"):
+        add(read_pseudo_ref(dg_dir, name), name)
+    for sha in get_stash_list(dg_dir):
+        add(sha, "stash")
+    for path, entry in read_index(dg_dir).entries.items():
+        if entry.mode != "160000":
+            add(entry.content_hash, f"index:{path}")
+    for record in TransactionLog(dg_dir).get_incomplete():
+        add(record.target_object_id, f"transaction {record.tx_id}")
+        add(record.previous_commit_sha, f"transaction {record.tx_id}")
+    return roots
+
+
+def mark(dg_dir: Path) -> Reachable:
+    """Walk everything in use. ``missing`` lists objects that are not stored.
+
+    In a partial clone, objects the remote still has are not missing.
+    """
+    roots = root_objects(dg_dir)
+    result = walk_reachable(dg_dir / "objects", roots)
+    if get_promisor_remote(dg_dir):
+        result.missing = {}
+    result.missing = {sha: roots.get(sha, source) for sha, source in result.missing.items()}
+    return result
 
 
 def mark_reachable(dg_dir: Path) -> Set[str]:
-    """Return a set of SHAs reachable from all refs (branches, tags, stash, HEAD)."""
+    """IDs of all objects in use."""
+    return set(mark(dg_dir).shas)
+
+
+class RepackResult(NamedTuple):
+    pack_id: Optional[str]  #: ``None`` if there was nothing to do
+    packed: int
+
+
+def _pack_files(dg_dir: Path) -> List[Path]:
+    pack_dir = dg_dir / "objects" / "pack"
+    return [*pack_dir.glob("pack-*.pack"), *pack_dir.glob("pack-*.idx"), *pack_dir.glob("*.bitmap")]
+
+
+def repack(dg_dir: Path, used: Optional[Reachable] = None) -> RepackResult:
+    """Put all objects in use into one verified pack and drop other copies.
+
+    Unused objects from old packs are written back as loose objects, so that
+    the usual age and quarantine rules apply to them.
+    """
     objects_dir = dg_dir / "objects"
-    reachable: Set[str] = set()
-    queue: list[str] = []
+    with RepositoryLock(dg_dir, timeout=15.0):
+        used = used or mark(dg_dir)
+        _require_complete(used)
+        if not used.shas:
+            return RepackResult(None, 0)
+        store = get_pack_store(objects_dir)
+        store.refresh()
+        wanted = set(used.shas)
+        loose = wanted & set(odb.iter_loose(objects_dir))
+        packed = set(store.all_shas())
+        if not loose and packed == wanted and len(store.pack_ids()) == 1:
+            return RepackResult(None, len(packed))
 
-    # 1. Gather all starting points (refs)
-    starting_shas: Set[str] = set()
-    
-    # Branches
-    for b in list_branches(dg_dir):
-        sha = get_branch(dg_dir, b)
-        if sha:
-            starting_shas.add(sha)
-    
-    # Tags
-    for t in list_tags(dg_dir):
-        sha = get_tag(dg_dir, t)
-        if sha:
-            starting_shas.add(sha)
-            
-    # Stashes
-    starting_shas.update(get_stash_list(dg_dir))
-    
-    # HEAD
-    head_sha = resolve_head(dg_dir)
-    if head_sha and len(head_sha) == 40:
-        starting_shas.add(head_sha)
+        old_files = _pack_files(dg_dir)
+        for sha in packed - wanted:
+            odb.write_serialized(objects_dir, odb.read_serialized(objects_dir, sha), sha)
+        pack_id, _ = PackWriter(dg_dir).create_pack(used.shas, used.paths)  # verifies the new pack
 
-    # Filter all starting SHAs for 40-char length to avoid corrupt/lock content
-    queue = [s for s in starting_shas if len(s) == 40]
-    
-    # 2. Traverse the DAG
-    while queue:
-        sha = queue.pop()
-        if sha in reachable:
-            continue
-        
-        reachable.add(sha)
-        
-        try:
-            obj = read_object(objects_dir, sha)
-        except (FileNotFoundError, ValueError):
-            # Missing object or corrupt - skip for GC marking
-            continue
-
-        if isinstance(obj, Commit):
-            # Mark tree and ALL parents
-            queue.append(obj.tree_sha)
-            queue.extend(obj.parent_shas)
-        elif isinstance(obj, Tree):
-            # Mark all entries
-            for entry in obj.entries:
-                queue.append(entry.sha)
-        elif isinstance(obj, Tag):
-            # Mark target
-            queue.append(obj.target_sha)
-            
-    return reachable
+        for path in old_files:
+            if path.stem != f"pack-{pack_id}":
+                _remove(path)
+        store.refresh()
+        for sha in loose:
+            path = odb.find_loose(objects_dir, sha)
+            if path is not None:
+                _remove(path)
+        _drop_empty_dirs(objects_dir)
+        return RepackResult(pack_id, len(used.shas))
 
 
-def collect_garbage(repo_root: Path, dry_run: bool = False, verbose: bool = False, prune_expire: int = 3600) -> tuple[int, int]:
-    """Sweep unreachable objects.
-    
-    Args:
-        repo_root: Path to repository.
-        dry_run: If True, only report what would be done.
-        verbose: Print detailed progress.
-        prune_expire: Only prune unreachable objects older than this (seconds). Default 1h.
-        
+def collect_garbage(repo_root: Path, dry_run: bool = False, verbose: bool = False,
+                    prune_expire: int = 3600) -> Tuple[int, int]:
+    """Pack used objects and quarantine old unused ones.
+
     Returns:
-        tuple (count_collected, count_total)
+        ``(unused objects quarantined, objects before)``. With ``dry_run``,
+        the first number counts what would be quarantined, whatever its age.
     """
     dg_dir = repo_root / DEEP_DIR
     objects_dir = dg_dir / "objects"
-    
     if not objects_dir.exists():
         return 0, 0
-    
-    # Safety: Acquire repository lock to prevent concurrent operations during GC
-    from deep.core.locks import RepositoryLock
-    repo_lock = RepositoryLock(dg_dir, timeout=15.0)
+
+    with RepositoryLock(dg_dir, timeout=15.0):
+        used = mark(dg_dir)
+        _require_complete(used)
+        before = odb.all_object_shas(objects_dir)
+        unused = before - set(used.shas)
+        if dry_run:
+            if verbose:
+                for sha in sorted(unused):
+                    print(f"Would quarantine: {sha}")
+            return len(unused), len(before)
+
+        result = repack(dg_dir, used)
+        if verbose and result.pack_id:
+            print(f"Compacted {result.packed} objects into pack-{result.pack_id}.pack")
+        moved = quarantine(dg_dir, unused, min_age=prune_expire)
+        if verbose:
+            for sha in moved:
+                print(f"Quarantined: {sha}")
+            if len(moved) < len(unused):
+                print(f"Kept {len(unused) - len(moved)} unused objects younger than {prune_expire}s")
+        _expire_quarantine(dg_dir)
+        return len(moved), len(before)
+
+
+def quarantine(dg_dir: Path, shas: Iterable[str], min_age: float = 0, suffix: str = "") -> List[str]:
+    """Move loose objects out of the database; returns the ones moved."""
+    objects_dir = dg_dir / "objects"
+    now = time.time()
+    target = dg_dir / "quarantine" / str(int(now))
+    moved = []
+    for sha in sorted(shas):
+        path = odb.find_loose(objects_dir, sha)
+        if path is None:
+            continue
+        try:
+            if min_age and now - path.stat().st_mtime < min_age:
+                continue
+            target.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(target / (sha + suffix)))
+        except FileNotFoundError:
+            continue
+        moved.append(sha)
+    _drop_empty_dirs(objects_dir)
+    return moved
+
+
+def _require_complete(used: Reachable) -> None:
+    if used.missing:
+        sha, source = next(iter(used.missing.items()))
+        raise DeepError(f"{len(used.missing)} object(s) in use are missing, for example {sha} "
+                        f"(needed by {source}). Nothing was changed. Run 'deep fsck' for details.")
+
+
+def _expire_quarantine(dg_dir: Path) -> None:
+    base = dg_dir / "quarantine"
+    if not base.is_dir():
+        return
+    limit = time.time() - QUARANTINE_DAYS * 24 * 3600
+    for directory in base.iterdir():
+        if directory.is_dir() and directory.name.isdigit() and int(directory.name) < limit:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+def _remove(path: Path) -> None:
+    """Delete a redundant copy. One that is in use (Windows) stays for next time."""
     try:
-        repo_lock.acquire()
-    except TimeoutError:
-        if verbose:
-            print("Deep: skipping GC — could not acquire repository lock.")
-        return 0, 0
-    
-    # Safety: Check for active WAL transactions BEFORE this process started.
-    # If we are running inside a TransactionManager, we expect ONE incomplete 
-    # transaction (ours). If there are more, they are stale/crashed.
-    from deep.storage.txlog import TransactionLog
-    txlog = TransactionLog(dg_dir)
-    incomplete = txlog.get_incomplete()
-    
-    # If more than 1 incomplete, or 1 and it's not very recent, require recovery.
-    if len(incomplete) > 1 or (len(incomplete) == 1 and time.time() - incomplete[0].timestamp > 60):
-        if verbose:
-            print(f"Deep: skipping GC — {len(incomplete)} stale transactions detected. Run recovery first.")
-        repo_lock.release()
-        return 0, 0
-    
-    # Identify ALL loose objects on disk BEFORE packing/unlinking
-    from deep.storage.objects import walk_loose_shas
-    all_loose_shas = set(walk_loose_shas(objects_dir))
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except PermissionError:
+        try:
+            os.chmod(path, 0o600)
+            path.unlink()
+        except OSError:
+            pass
 
-    # Perform Marking
-    marked = mark_reachable(dg_dir)
-    
-    # Phase 1: Packfile Compaction
-    if not dry_run and marked:
-        from deep.storage.pack import PackWriter
-        writer = PackWriter(dg_dir)
-        # Identify existing packs before creating a new one
-        existing_packs = list(writer.pack_dir.glob("pack-*.pack")) + list(writer.pack_dir.glob("pack-*.idx"))
-        
-        pack_sha, idx_sha = writer.create_pack(list(marked))
-        if verbose:
-            print(f"Compacted {len(marked)} objects into pack-{pack_sha}.pack")
-        
-        # Now that they are packed, we can remove the loose copies
-        from deep.storage.objects import _object_path
-        for sha in marked:
-            loose_path = _object_path(objects_dir, sha)
-            if loose_path.exists():
-                loose_path.unlink()
-        
-        # Delete old packfiles that were not just created
-        new_pack_base = f"pack-{pack_sha}"
-        for p in existing_packs:
-            if p.stem != new_pack_base:
-                try:
-                    p.unlink()
-                    if verbose:
-                        print(f"Removed old pack file: {p.name}")
-                except OSError:
-                    pass
 
-    unreachable = all_loose_shas - marked
-    
-    if not dry_run and unreachable:
-        # Create quarantine dir
-        timestamp = int(time.time())
-        quarantine_dir = dg_dir / "quarantine" / str(timestamp)
-        quarantine_dir.mkdir(parents=True, exist_ok=True)
-        
-        from deep.storage.objects import _object_path
-        now = time.time()
-        for sha in unreachable:
-            src = _object_path(objects_dir, sha, level=2)
-            if not src.exists():
-                src = _object_path(objects_dir, sha, level=1)
-                
-            if src.exists():
-                # Age threshold check
-                try:
-                    mtime = os.path.getmtime(src)
-                    age = now - mtime
-                    if age < prune_expire:
-                        if verbose:
-                            print(f"Skipping recently created object: {sha} (age: {age:.1f}s, threshold: {prune_expire}s)")
-                        continue
-                except OSError:
-                    continue
-
-                dst = quarantine_dir / sha
-                shutil.move(src, dst)
-                if verbose:
-                    print(f"Quarantined: {sha}")
-                
-        # Cleanup empty directories in objects
-        for root, dirs, files in os.walk(objects_dir, topdown=False):
-            if not files and not dirs:
-                try:
-                    os.rmdir(root)
-                except OSError:
-                    pass
-    elif dry_run and verbose:
-        for sha in unreachable:
-            print(f"Would quarantine: {sha}")
-
-    # Prune old quarantine directories (> 14 days)
-    if not dry_run:
-        quarantine_base = dg_dir / "quarantine"
-        if quarantine_base.exists():
-            now = time.time()
-            prune_thresh = 14 * 24 * 3600
-            for qdir in quarantine_base.iterdir():
-                if qdir.is_dir():
-                    try:
-                        q_time = int(qdir.name)
-                        if now - q_time > prune_thresh:
-                            shutil.rmtree(qdir)
-                            if verbose:
-                                print(f"Pruned old quarantine: {qdir.name}")
-                    except ValueError:
-                        pass
-
-    repo_lock.release()
-    # Total count = objects that were loose initially.
-    # We don't delve into existing packs for the 'count_total' in this simple GC.
-    return len(unreachable), len(all_loose_shas)
+def _drop_empty_dirs(objects_dir: Path) -> None:
+    for root, dirs, files in os.walk(objects_dir, topdown=False):
+        if not files and len(Path(root).name) == 2 and Path(root) != objects_dir:
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass

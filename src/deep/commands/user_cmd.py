@@ -8,7 +8,6 @@ from __future__ import annotations
 from deep.core.errors import DeepCLIException
 
 import sys
-from pathlib import Path
 
 from deep.core.constants import DEEP_DIR
 from deep.core.repository import find_repo
@@ -67,8 +66,8 @@ def run(args) -> None:
         print(f"{'Username':<15} {'Email':<25} {'Public Key'}")
         print("-" * 60)
         for u in users:
-            pub_short = u.public_key[:20] + "..." if len(u.public_key) > 20 else u.public_key
-            print(f"{u.username:<15} {u.email:<25} {pub_short}")
+            pub_short = (u.public_key or '')[:20]
+            print(f"{u.username:<15} {u.email or '':<25} {pub_short}")
 
     elif cmd in ("info", "show"):
         if not username:

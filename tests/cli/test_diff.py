@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from deep.core.diff import diff_lines, diff_working_tree
+from deep.core.diff import diff_working_tree
 from deep.cli.main import main
 
 
@@ -19,24 +19,6 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
     main(["init"])
     return tmp_path
-
-
-class TestDiffLines:
-    def test_identical(self) -> None:
-        assert diff_lines(["a", "b"], ["a", "b"]) == ""
-
-    def test_addition(self) -> None:
-        result = diff_lines(["a"], ["a", "b"])
-        assert "+b" in result
-
-    def test_deletion(self) -> None:
-        result = diff_lines(["a", "b"], ["a"])
-        assert "-b" in result
-
-    def test_modification(self) -> None:
-        result = diff_lines(["hello"], ["world"])
-        assert "-hello" in result
-        assert "+world" in result
 
 
 class TestDiffWorkingTree:

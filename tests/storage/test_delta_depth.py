@@ -1,5 +1,4 @@
 import pytest
-from pathlib import Path
 from deep.core.repository import init_repo
 from deep.storage.objects import (
     Blob, 

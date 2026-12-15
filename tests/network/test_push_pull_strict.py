@@ -2,7 +2,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-import pytest
 
 def run_deep(*args, cwd=None):
     # Ensure PYTHONPATH is set to include the src directory
@@ -17,7 +16,7 @@ def run_deep(*args, cwd=None):
         [sys.executable, "-m", "deep.cli.main", *args],
         cwd=cwd,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         env=env
     )
 
@@ -69,7 +68,8 @@ def test_cli_pull_physical_verify(tmp_path):
     run_deep("clone", str(repo_a), str(repo_b), cwd=tmp_path)
     
     # Manually delete the object for the current commit in B
-    obj_path = repo_b / ".deep" / "objects" / sha_a[:2] / sha_a[2:]
+    from deep.storage import odb
+    obj_path = odb.loose_path(repo_b / ".deep" / "objects", sha_a)
     assert obj_path.exists()
     obj_path.unlink()
     

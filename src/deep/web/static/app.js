@@ -1,3 +1,9 @@
+/* Everything that comes from the repository (paths, messages, names) is
+   untrusted: esc() for text and attributes, arg() for values passed to a
+   function in an inline handler, e.g. onclick="open(${arg(path)})". */
+const esc = (value) => String(value ?? '').replace(/[&<>"'`]/g, (c) => `&#${c.charCodeAt(0)};`);
+const arg = (value) => esc(JSON.stringify(String(value ?? '')));
+
 const EditorEngine = {
     editor: null,
     openTabs: [], // Array of filepaths
@@ -89,7 +95,7 @@ const EditorEngine = {
             let timeout;
             this.editor.onDidChangeModelContent(async () => {
                 const model = this.editor.getModel();
-                if (this.activeTab && !this.dirtyTabs.includes(this.activeTab)) {
+                if (!this.loading && this.activeTab && !this.dirtyTabs.includes(this.activeTab)) {
                     this.dirtyTabs.push(this.activeTab);
                     this.renderTabs(); // Show the ● dot
                 }
@@ -97,7 +103,7 @@ const EditorEngine = {
                 timeout = setTimeout(async () => {
                     this.parseOutline();
                     
-                    // Live Diagnostics / Linting (Level 2)
+                    // Live Diagnostics / Linting
                     if (model && model.getLanguageId() === 'python') {
                         const res = await App.api('/api/language/analyze', 'POST', { code: model.getValue(), language: 'python' });
                         if (res && res.diagnostics) {
@@ -189,12 +195,12 @@ const EditorEngine = {
                             childDiv.classList.toggle('hidden');
                             const icon = this.querySelector('.fa-chevron-right');
                             icon.style.transform = childDiv.classList.contains('hidden') ? '' : 'rotate(90deg)';
-                            EditorEngine.selectNode('${fullPath}', true, event);
+                            EditorEngine.selectNode(${arg(fullPath)}, true, event);
                          "
-                         oncontextmenu="event.preventDefault(); event.stopPropagation(); EditorEngine.contextMenuTarget = '${fullPath}'; const cm = document.getElementById('context-menu'); cm.classList.remove('hidden'); cm.style.left = event.pageX + 'px'; cm.style.top = event.pageY + 'px';">
+                         oncontextmenu="event.preventDefault(); event.stopPropagation(); EditorEngine.contextMenuTarget = ${arg(fullPath)}; const cm = document.getElementById('context-menu'); cm.classList.remove('hidden'); cm.style.left = event.pageX + 'px'; cm.style.top = event.pageY + 'px';">
                         <i class="fa-solid fa-chevron-right text-[10px] text-slate-500 mr-1 group-hover:text-white transition-transform" style="transform: ${isOpen ? 'rotate(90deg)' : ''}"></i>
                         <i class="fa-solid ${isOpen ? 'fa-folder-open' : 'fa-folder'} ${colorClass !== 'text-slate-300' ? colorClass : 'text-cyan-500'} mr-1.5 w-4 text-center"></i>
-                        <span class="${colorClass !== 'text-slate-300' ? colorClass : 'text-slate-300'} truncate group-hover:text-white transition-colors">${name}</span>
+                        <span class="${colorClass !== 'text-slate-300' ? colorClass : 'text-slate-300'} truncate group-hover:text-white transition-colors">${esc(name)}</span>
                     </div>
                     <div class="${isOpen ? '' : 'hidden'} border-l border-slate-700/50 ml-2 shadow-inner">${childrenHtml}</div>
                 </div>`;
@@ -208,11 +214,11 @@ const EditorEngine = {
 
                 return `
                 <div class="ml-2 flex items-center justify-between py-[2px] px-1 cursor-pointer group rounded transition-colors ${this.selectedPath === fullPath ? 'bg-cyan-900/40 text-cyan-50' : (this.activeTab === fullPath ? 'bg-slate-800/50 text-slate-200' : 'hover:bg-slate-800/50')}" 
-                     onclick="EditorEngine.selectNode('${fullPath}', false, event)"
-                     oncontextmenu="event.preventDefault(); event.stopPropagation(); EditorEngine.contextMenuTarget = '${fullPath}'; const cm = document.getElementById('context-menu'); cm.classList.remove('hidden'); cm.style.left = event.pageX + 'px'; cm.style.top = event.pageY + 'px';">
+                     onclick="EditorEngine.selectNode(${arg(fullPath)}, false, event)"
+                     oncontextmenu="event.preventDefault(); event.stopPropagation(); EditorEngine.contextMenuTarget = ${arg(fullPath)}; const cm = document.getElementById('context-menu'); cm.classList.remove('hidden'); cm.style.left = event.pageX + 'px'; cm.style.top = event.pageY + 'px';">
                     <div class="flex items-center truncate">
                         <i class="${icon} mr-1.5 w-4 text-center"></i>
-                        <span class="${colorClass} truncate">${name}</span>
+                        <span class="${colorClass} truncate">${esc(name)}</span>
                     </div>
                     ${badge ? `<span class="text-[9px] font-bold ${colorClass} opacity-80 pr-1">${badge}</span>` : ''}
                 </div>`;
@@ -235,17 +241,23 @@ const EditorEngine = {
         this.saveState();
         
         const bc = document.getElementById('editor-breadcrumbs');
-        if(bc) bc.innerHTML = path.split('/').map(p => `<span>${p}</span>`).join(' <i class="fa-solid fa-chevron-right text-[8px] mx-1"></i> ');
+        if(bc) bc.innerHTML = path.split('/').map(p => `<span>${esc(p)}</span>`).join(' <i class="fa-solid fa-chevron-right text-[8px] mx-1"></i> ');
 
-        // Retrieve or create Monaco Model
+        // Files without unsaved edits are read again: a checkout or another
+        // program may have changed them since they were opened.
         let model = this.models[path];
-        if (!model) {
+        if (!model || !this.dirtyTabs.includes(path)) {
             const data = await App.api(`/api/file?path=${encodeURIComponent(path)}`);
             if (!data) return;
             const content = data.isBinary ? `// Binary file\n// ${data.content}` : data.content;
-            const langId = LanguageEngine.getLangFromExt(path);
-            model = monaco.editor.createModel(content, langId, monaco.Uri.file(path));
-            this.models[path] = model;
+            if (!model) {
+                model = monaco.editor.createModel(content, LanguageEngine.getLangFromExt(path), monaco.Uri.file(path));
+                this.models[path] = model;
+            } else if (model.getValue() !== content) {
+                this.loading = true;
+                model.setValue(content);
+                this.loading = false;
+            }
         }
 
         // Apply Model to the currently active pane
@@ -282,9 +294,9 @@ const EditorEngine = {
             const bg = isActive ? 'bg-slate-900 shadow-inner border-t-2 border-t-cyan-500 text-cyan-50' : 'bg-slate-950 text-slate-400 hover:bg-slate-900/50 hover:text-slate-300 border-t-2 border-transparent';
             
             return `
-            <div class="${bg} px-4 py-2 text-[12px] font-sans cursor-pointer flex items-center gap-2 border-r border-slate-800 shrink-0 group transition-all" onclick="EditorEngine.openFile('${tab}')">
-                <span class="${isDirty ? 'italic' : ''}">${filename}</span>
-                <div class="flex items-center justify-center w-5 h-5 hover:bg-slate-800 rounded transition-colors" onclick="event.stopPropagation(); EditorEngine.closeTab('${tab}')">
+            <div class="${bg} px-4 py-2 text-[12px] font-sans cursor-pointer flex items-center gap-2 border-r border-slate-800 shrink-0 group transition-all" onclick="EditorEngine.openFile(${arg(tab)})">
+                <span class="${isDirty ? 'italic' : ''}">${esc(filename)}</span>
+                <div class="flex items-center justify-center w-5 h-5 hover:bg-slate-800 rounded transition-colors" onclick="event.stopPropagation(); EditorEngine.closeTab(${arg(tab)})">
                     ${isDirty 
                         ? `<span class="text-[8px] text-cyan-400 group-hover:hidden">●</span><i class="fa-solid fa-xmark text-[10px] hidden group-hover:block"></i>`
                         : `<i class="fa-solid fa-xmark text-[10px] opacity-0 group-hover:opacity-100 transition-opacity"></i>`
@@ -317,8 +329,8 @@ const EditorEngine = {
         if(!query) return this.loadTree();
         const results = this.treeData.filter(f => f.name.toLowerCase().includes(query.toLowerCase()));
         document.getElementById('editor-tree').innerHTML = results.map(f => `
-            <div class="ml-2 flex items-center py-1 cursor-pointer hover:bg-[#2a2d2e] text-[#cccccc]" onclick="EditorEngine.openFile('${f.path}')">
-                <i class="fa-regular fa-file-code mr-1.5 w-4 text-center"></i> <span class="truncate">${f.path}</span>
+            <div class="ml-2 flex items-center py-1 cursor-pointer hover:bg-[#2a2d2e] text-[#cccccc]" onclick="EditorEngine.openFile(${arg(f.path)})">
+                <i class="fa-regular fa-file-code mr-1.5 w-4 text-center"></i> <span class="truncate">${esc(f.path)}</span>
             </div>
         `).join('');
     },
@@ -327,9 +339,9 @@ const EditorEngine = {
         if(!query) return;
         const results = this.treeData.filter(f => f.name.toLowerCase().includes(query.toLowerCase())).slice(0,10);
         document.getElementById('cmd-results').innerHTML = results.map(f => `
-            <div class="p-3 hover:bg-[#0060a0] cursor-pointer text-white border-b border-[#333]" onclick="EditorEngine.openFile('${f.path}'); document.getElementById('editor-command-palette').classList.add('hidden')">
-                <div class="font-bold">${f.name}</div>
-                <div class="text-xs text-gray-400">${f.path}</div>
+            <div class="p-3 hover:bg-[#0060a0] cursor-pointer text-white border-b border-[#333]" onclick="EditorEngine.openFile(${arg(f.path)}); document.getElementById('editor-command-palette').classList.add('hidden')">
+                <div class="font-bold">${esc(f.name)}</div>
+                <div class="text-xs text-gray-400">${esc(f.path)}</div>
             </div>
         `).join('');
     },
@@ -345,7 +357,7 @@ const EditorEngine = {
             if (line.match(/^\s*(def|class|function)\s+\w+/)) {
                 const name = line.replace(/^\s*(def|class|function)\s+/, '').split('(')[0].split(':')[0];
                 const type = line.includes('class') ? 'fa-cube text-orange-400' : 'fa-box text-purple-400';
-                outlineHtml += `<div class="text-[#cccccc] text-[11px] py-1 cursor-pointer hover:bg-[#2a2d2e] flex items-center px-2 truncate" onclick="EditorEngine.editor.revealLine(${idx + 1})"><i class="fa-solid ${type} w-4 mr-1"></i> ${name}</div>`;
+                outlineHtml += `<div class="text-[#cccccc] text-[11px] py-1 cursor-pointer hover:bg-[#2a2d2e] flex items-center px-2 truncate" onclick="EditorEngine.editor.revealLine(${idx + 1})"><i class="fa-solid ${esc(type)} w-4 mr-1"></i> ${esc(name)}</div>`;
             }
         });
         document.getElementById('editor-outline').innerHTML = outlineHtml || '<div class="text-[#858585] text-[10px] p-2">No symbols found.</div>';
@@ -496,8 +508,7 @@ const EditorEngine = {
         const filename = this.contextMenuTarget.split('/').pop();
         const newName = prompt(`Rename ${filename}:`, filename);
         if(newName) {
-            // Using placeholder /api/item/rename endpoint, fallback if missing
-            App.api('/api/item/rename', 'POST', { path: this.contextMenuTarget, new_name: newName }).then(() => this.loadTree());
+                App.api('/api/item/rename', 'POST', { path: this.contextMenuTarget, new_name: newName }).then(() => this.loadTree());
         }
     },
     
@@ -654,19 +665,14 @@ const LanguageEngine = {
     }
 };
 
-/**
- * ⚓ Deep Studio — app.js (Final Overhaul)
- * The Definitive State Machine for Deep Studio IDE.
- */
+/* Application state, panels and dialogs. */
 
 const App = {
     state: {
         tab: 'code',
-        currentFile: null,
-        editor: null,
+                editor: null,
         graphInstance: null,
-        workspace: { branch: 'main', dirty: false },
-        activeContextPath: null // Tracks selection in Explorer
+        workspace: { branch: 'main', dirty: false }
     },
 
     isModifiedAfterStaging(file, staged, unstaged) {
@@ -682,14 +688,12 @@ const App = {
     },
 
     async init() {
-        console.log("⚓ Deep Studio Final Overhaul Booting...");
-        this.initEditor();
         await this.syncWorkspace();
         
         // Set Project Name in Sidebar Header
         const repoRoot = this.state.workspace.repo_path || "Project";
         const projectName = repoRoot.split(/[\\/]/).pop();
-        const headerName = document.getElementById('explorer-project-name');
+        const headerName = document.getElementById('editor-sb-title');
         if(headerName) headerName.textContent = projectName;
 
         this.switchTab('code');
@@ -703,7 +707,7 @@ const App = {
             // Fallback for missing container
             const t = document.createElement('div');
             t.className = `fixed bottom-8 left-1/2 -translate-x-1/2 px-6 py-3 rounded-2xl text-[11px] font-black uppercase tracking-[0.2em] shadow-2xl z-[200] animate-in slide-in-from-bottom-5 duration-300 ${error ? 'bg-red-500 text-white' : 'bg-indigo-600 text-white'}`;
-            t.innerHTML = `<i class="fa-solid ${error?'fa-triangle-exclamation':'fa-check-circle'} mr-2"></i> ${msg}`;
+            t.innerHTML = `<i class="fa-solid ${error?'fa-triangle-exclamation':'fa-check-circle'} mr-2"></i> ${esc(msg)}`;
             document.body.appendChild(t);
             setTimeout(()=>t.remove(), 4000);
             return;
@@ -760,38 +764,19 @@ const App = {
         const panelEl = document.getElementById(`panel-${tabId}`);
         if (panelEl) panelEl.classList.add('active');
 
-        // Sidebar Visibility (Phase 6)
-        const sidebar = document.getElementById('explorer-sidebar');
-        if (sidebar) {
-            if (tabId === 'code') sidebar.classList.remove('hidden');
-            else sidebar.classList.add('hidden');
-        }
-
         if (tabId === 'code') { 
             // Initialize Editor Engine if not already done
             if (!EditorEngine.editor) EditorEngine.init();
             else EditorEngine.loadTree(); // Refresh on tab switch
         }
-        else if (tabId === 'graph') { this.loadRefsSidebar(); this.loadGraph(); }
-        else if (tabId === 'diff') { this.loadDiffSidebar(); this.loadDiffContent(); }
+        else if (tabId === 'graph') { this.loadGraph(); }
+        else if (tabId === 'diff') { this.loadDiffContent(); }
         else if (tabId === 'prs') { this.loadPRs(); }
         else if (tabId === 'issues') { this.loadIssues(); }
     },
 
-    /* --- EDITOR MODULE (VSCODE PARITY) --- */
-    initEditor() {
-        const legacySidebar = document.getElementById('explorer-sidebar');
-        if (legacySidebar) legacySidebar.style.display = 'none';
-        if (window.EditorApp) EditorApp.init();
-    },
-    async loadTree() { if (window.EditorApp) await EditorApp.loadTree(); },
-    setExplorerContext(path, type) { if (window.EditorApp) EditorApp.openFile(path); },
-    async openFile(path) { if (window.EditorApp) await EditorApp.openFile(path); },
-    async saveCurrentFile() { if (window.EditorApp) await EditorApp.executeCommand('save'); },
-
-    async triggerCheckout() {
-        await this.showBranchPickerModal();
-    },
+    async loadTree() { await EditorEngine.loadTree(); },
+    async openFile(path) { await EditorEngine.openFile(path); },
 
     async showBranchPickerModal() {
         const branches = await this.api('/api/branches');
@@ -799,12 +784,13 @@ const App = {
 
         const current = this.state.workspace.branch;
         const branchListHtml = branches.map(b => `
-            <div onclick="App.performCheckout('${b}')" class="group flex items-center justify-between p-4 rounded-xl border border-slate-800 hover:border-cyan-500/50 hover:bg-cyan-500/5 transition-all cursor-pointer ${b === current ? 'bg-cyan-500/10 border-cyan-500/30' : 'bg-slate-950/50'}">
+            <div onclick="App.performCheckout(${arg(b)})" class="group flex items-center justify-between p-4 rounded-xl border border-slate-800 hover:border-cyan-500/50 hover:bg-cyan-500/5 transition-all cursor-pointer ${b === current ? 'bg-cyan-500/10 border-cyan-500/30' : 'bg-slate-950/50'}">
                 <div class="flex items-center gap-3">
                     <i class="fa-solid fa-code-branch ${b === current ? 'text-cyan-400' : 'text-slate-500 group-hover:text-cyan-400'}"></i>
-                    <span class="font-mono text-sm ${b === current ? 'text-white font-bold' : 'text-slate-400 group-hover:text-white'}">${b}</span>
+                    <span class="font-mono text-sm ${b === current ? 'text-white font-bold' : 'text-slate-400 group-hover:text-white'}">${esc(b)}</span>
                 </div>
-                ${b === current ? '<span class="text-[9px] font-black text-cyan-500 uppercase tracking-widest">Active</span>' : ''}
+                ${b === current ? '<span class="text-[9px] font-black text-cyan-500 uppercase tracking-widest">Active</span>'
+                    : `<button onclick="event.stopPropagation(); App.triggerMerge(${arg(b)})" title="Merge into ${esc(current)}" class="text-[9px] font-black text-slate-500 hover:text-purple-400 uppercase tracking-widest">Merge</button>`}
             </div>
         `).join('');
 
@@ -819,6 +805,10 @@ const App = {
                     </div>
                     <div class="p-6 flex flex-col gap-3 overflow-y-auto bg-[#0b101a] custom-scrollbar">
                         ${branchListHtml}
+                    </div>
+                    <div class="p-4 bg-slate-900 border-t border-slate-800 flex gap-2 shrink-0">
+                        <input type="text" id="new-branch-input" placeholder="New branch from ${esc(current)}" onkeydown="if (event.key === 'Enter') App.createAndCheckoutBranch()" class="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-cyan-500">
+                        <button onclick="App.createAndCheckoutBranch()" class="bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg px-4 text-xs font-bold">Create</button>
                     </div>
                 </div>
             </div>
@@ -861,17 +851,7 @@ const App = {
             this.toast(`Discarded changes in: ${filepath}`);
             this.syncWorkspace();
             if(this.state.tab === 'diff') this.loadDiffContent();
-            if(this.state.currentFile === filepath) this.openFile(filepath); // Reload in editor if open
-        }
-    },
-
-    async unstageAll() {
-        if(!confirm("Unstage all files?")) return;
-        const res = await this.api('/api/unstage_all', 'POST');
-        if (res && res.success) {
-            this.toast("All files unstaged.");
-            this.syncWorkspace();
-            if(this.state.tab === 'diff') this.loadDiffContent();
+            if (EditorEngine.activeTab === filepath) this.openFile(filepath);
         }
     },
 
@@ -903,20 +883,6 @@ const App = {
             this.syncWorkspace();
             this.loadDiffContent();
         }
-    },
-
-    filterWorkingTree() {
-        const q = document.getElementById('wt-search-input').value.toLowerCase();
-        document.querySelectorAll('#list-unstaged > div, #list-staged > div').forEach(el => {
-            const text = el.querySelector('span').textContent.toLowerCase();
-            el.style.display = text.includes(q) ? 'flex' : 'none';
-        });
-        
-        // Also filter diff tiles
-        document.querySelectorAll('.glass-tile').forEach(tile => {
-            const text = tile.querySelector('h4').textContent.toLowerCase();
-            tile.style.display = text.includes(q) ? 'block' : 'none';
-        });
     },
 
     getFileIcon(filename) {
@@ -991,116 +957,17 @@ const App = {
 
     /* --- CONTEXT-AWARE CREATION LOGIC --- */
 
-    createItem(type) {
-        let parentDir = ''; 
-        if (this.state.activeContextPath) {
-            const pathParts = this.state.activeContextPath.split('/');
-            const isFileSelection = pathParts[pathParts.length - 1].includes('.');
-            if (isFileSelection) {
-                pathParts.pop(); 
-                parentDir = pathParts.join('/');
-            } else {
-                parentDir = this.state.activeContextPath;
-            }
-        }
-        parentDir = parentDir.replace(/\\/g, '/');
-        if(parentDir && !parentDir.endsWith('/')) parentDir += '/';
-        this.showCreationModal(type, parentDir);
-    },
-
-    showCreationModal(type, parentDir) {
-        const title = type === 'file' ? 'New File' : 'New Folder';
-        const icon = type === 'file' ? 'fa-file-medical text-cyan-500' : 'fa-folder-plus text-cyan-500';
-        const modalHtml = `
-            <div id="creation-modal" class="fixed inset-0 bg-black/80 flex items-center justify-center z-[200] animate-in fade-in duration-200">
-                <div class="bg-gray-900 border border-gray-700 rounded-xl w-96 overflow-hidden shadow-2xl flex flex-col">
-                    <div class="p-4 bg-gray-800 border-b border-gray-700 flex justify-between items-center select-none">
-                        <h3 class="font-bold text-white flex items-center gap-2 text-xs uppercase tracking-widest"><i class="fa-solid ${icon}"></i> ${title}</h3>
-                        <button onclick="document.getElementById('creation-modal').remove()" class="text-gray-400 hover:text-white transition-colors"><i class="fa-solid fa-xmark"></i></button>
-                    </div>
-                    <div class="p-4 bg-gray-950">
-                        <div class="text-[10px] text-slate-500 mb-2 font-mono truncate">Creating in: /${parentDir || '(root)'}</div>
-                        <input type="text" id="item-name-input" placeholder="Name (e.g. main.py)" class="w-full bg-gray-900 border border-gray-700 rounded p-2 text-white text-sm focus:outline-none focus:border-cyan-500">
-                    </div>
-                    <div class="p-3 bg-gray-900 border-t border-gray-800 flex justify-end">
-                        <button onclick="App.submitNewItem('${type}', '${parentDir}')" class="bg-cyan-600 hover:bg-cyan-500 text-white rounded px-4 py-1.5 font-bold text-xs uppercase tracking-widest transition-colors shadow-lg">Create</button>
-                    </div>
-                </div>
-            </div>
-        `;
-        document.body.insertAdjacentHTML('beforeend', modalHtml);
-        const input = document.getElementById('item-name-input');
-        input.focus();
-        input.addEventListener('keypress', (e) => { if (e.key === 'Enter') App.submitNewItem(type, parentDir); });
-    },
-
-    async submitNewItem(type, parentDir) {
-        const inputName = document.getElementById('item-name-input').value.trim();
-        document.getElementById('creation-modal')?.remove();
-        if (!inputName) return this.toast("Name required", true);
-        if (inputName.includes('/') || inputName.includes('\\')) return this.toast("Name cannot contain slashes.", true);
-
-        const fullRelPath = parentDir + inputName;
-        this.toast(`Creating ${type}: /${fullRelPath}...`);
-        const res = await this.api('/api/item/create', 'POST', { path: fullRelPath, type: type });
-        if (res) {
-            this.toast(`${type.charAt(0).toUpperCase() + type.slice(1)} created successfully.`);
-            this.state.activeContextPath = res.path; 
-            this.loadTree(); 
-        }
-    },
-
-    async commitCurrentFile() {
-        if (!this.state.currentFile) return this.toast("No file open.", true);
-        const msg = document.getElementById('commit-msg-input')?.value.trim() || "Update";
-        // if (!msg) return this.toast("Message required.", true); // let it be optional as user said allow_empty
-        const res = await this.api('/api/commit', 'POST', { filepath: this.state.currentFile, content: this.state.editor.getValue(), message: msg });
-        if (res) { 
-            this.toast("Committed successfully!"); 
-            const msgInput = document.getElementById('commit-msg-input');
-            if(msgInput) msgInput.value = ''; 
-            await this.refreshStatus(); 
-            if (this.state.tab === 'diff') await this.refreshDiff();
-        }
-    },
-
     /* --- BRANCHING --- */
-    async triggerCheckout() {
-        const data = await this.api('/api/graph');
-        if (!data) return;
-        const branches = Object.keys(data.refs).filter(r => r.startsWith('branch:')).map(r => r.replace('branch:', ''));
-        const listHtml = branches.map(b => `<div class="p-3 hover:bg-cyan-900/40 cursor-pointer text-cyan-400 font-bold border-b border-gray-800 transition-colors flex items-center" onclick="App.executeCheckout('${b}')"><i class="fa-solid fa-code-branch mr-3 opacity-50"></i> ${b}</div>`).join('');
-        const modalHtml = `<div id="branch-modal" class="fixed inset-0 bg-black/80 flex items-center justify-center z-[100] animate-in fade-in duration-200"><div class="bg-gray-900 border border-gray-700 rounded-xl w-96 overflow-hidden shadow-2xl flex flex-col"><div class="p-4 bg-gray-800 border-b border-gray-700 flex justify-between items-center"><h3 class="font-bold text-white uppercase text-xs tracking-widest">Switch Branch</h3><button onclick="document.getElementById('branch-modal').remove()" class="text-gray-400 hover:text-white"><i class="fa-solid fa-xmark"></i></button></div><div class="max-h-64 overflow-y-auto bg-black/40">${listHtml}</div><div class="p-4 bg-gray-950 border-t border-gray-800"><input type="text" id="new-branch-input" placeholder="New branch name..." class="w-full bg-gray-900 border border-gray-700 rounded p-2 text-white text-sm mb-3 outline-none focus:border-cyan-500"><button onclick="App.createAndCheckoutBranch()" class="w-full bg-cyan-700 hover:bg-cyan-600 text-white rounded p-2 font-bold transition-all shadow-lg">Create & Checkout</button></div></div></div>`;
-        document.body.insertAdjacentHTML('beforeend', modalHtml);
-    },
+    async triggerCheckout() { await this.showBranchPickerModal(); },
 
-    async executeCheckout(branch) {
-        document.getElementById('branch-modal')?.remove();
-        const res = await this.api('/api/branch/checkout', 'POST', { branch });
-        if (res) { this.toast(`Checked out ${branch}`); await this.syncWorkspace(); if(this.state.tab === 'code') this.loadTree(); }
-    },
     
     async createAndCheckoutBranch() {
         const name = document.getElementById('new-branch-input').value.trim();
         if (!name) return this.toast("Branch name required", true);
-        document.getElementById('branch-modal')?.remove();
-        if (await this.api('/api/branch/create', 'POST', { name })) this.executeCheckout(name);
+        if (await this.api('/api/branch/create', 'POST', { name })) this.performCheckout(name);
     },
 
     /* --- GRAPH & DIFF --- */
-    async loadRefsSidebar() {
-        const data = await this.api('/api/graph');
-        if (!data) return;
-        let html = '<div class="space-y-2">';
-        for (const [ref, sha] of Object.entries(data.refs || {})) {
-            if (ref === "HEAD") continue;
-            const isB = ref.startsWith('branch:');
-            const n = ref.replace('branch:', '').replace('tag:', '');
-            html += `<div class="bg-gray-800/50 p-2 rounded flex justify-between items-center border border-gray-700 hover:border-gray-600 transition-colors"><span class="font-bold ${isB?'text-cyan-400':'text-amber-400'} cursor-pointer text-xs" onclick="App.executeCheckout('${n}')"><i class="fa-solid ${isB?'fa-code-branch':'fa-tag'} mr-1"></i> ${n}</span><i class="fa-solid fa-code-merge text-gray-500 hover:text-green-400 cursor-pointer text-xs transition-colors" onclick="App.triggerMerge('${n}')"></i></div>`;
-        }
-        document.getElementById('sidebar-content').innerHTML = html + '</div>';
-    },
-
     async loadGraph() {
         const data = await this.api('/api/graph');
         if (!data) return;
@@ -1253,10 +1120,10 @@ const App = {
 
         const fileList = document.getElementById('cd-files-list');
         fileList.innerHTML = data.files.map(f => `
-            <div onclick="App.showCommitFileDiff('${sha}', '${f.path}')" class="group flex items-center justify-between p-3 rounded-xl bg-slate-900/50 border border-slate-800 hover:border-cyan-500/50 hover:bg-slate-800 transition-all cursor-pointer">
+            <div onclick="App.showCommitFileDiff(${arg(sha)}, ${arg(f.path)})" class="group flex items-center justify-between p-3 rounded-xl bg-slate-900/50 border border-slate-800 hover:border-cyan-500/50 hover:bg-slate-800 transition-all cursor-pointer">
                 <div class="flex items-center gap-3 truncate">
                     <i class="${this.getFileIcon(f.path)} text-[10px] opacity-50"></i>
-                    <span class="text-xs font-mono text-slate-300 group-hover:text-white truncate">${f.path}</span>
+                    <span class="text-xs font-mono text-slate-300 group-hover:text-white truncate">${esc(f.path)}</span>
                 </div>
                 <div class="flex items-center gap-2 font-mono text-[9px] shrink-0">
                     <span class="text-green-500">+${f.added}</span>
@@ -1286,10 +1153,7 @@ const App = {
     async showCommitFileDiff(sha, path) {
         // We'll reuse the existing diff rendering logic but in a modal
         this.toast(`Loading diff for ${path}...`);
-        // For simplicity, we fetch the tree-diff text from the server if we add an endpoint, 
-        // OR we just use the current logic if it can be adapted.
-        // Let's assume we have /api/commit/file_diff?sha=...&path=...
-        const data = await this.api(`/api/diff?sha=${sha}&path=${path}`);
+        const data = await this.api(`/api/diff?sha=${sha}&path=${encodeURIComponent(path)}`);
         if (!data || !data.diff) return;
         
         const modalHtml = `
@@ -1298,7 +1162,7 @@ const App = {
                     <div class="p-6 bg-slate-800 border-b border-slate-700 flex justify-between items-center shrink-0">
                         <div>
                             <div class="text-[9px] font-black text-cyan-500 uppercase tracking-widest mb-1">File Diff Viewer</div>
-                            <h3 class="text-white font-mono text-xs font-bold truncate">${path} <span class="text-slate-500 ml-2">@ ${sha.substring(0,7)}</span></h3>
+                            <h3 class="text-white font-mono text-xs font-bold truncate">${esc(path)} <span class="text-slate-500 ml-2">@ ${sha.substring(0,7)}</span></h3>
                         </div>
                         <button onclick="document.getElementById('diff-modal').remove()" class="text-slate-400 hover:text-white transition-colors p-2"><i class="fa-solid fa-xmark"></i></button>
                     </div>
@@ -1309,7 +1173,7 @@ const App = {
                                 if(l.startsWith('+') && !l.startsWith('+++')) cls = 'bg-green-950/40 text-green-300 border-l-2 border-green-500';
                                 else if(l.startsWith('-') && !l.startsWith('---')) cls = 'bg-red-950/40 text-red-300 border-l-2 border-red-500';
                                 else if(l.startsWith('@@')) cls = 'text-cyan-500 bg-cyan-950/20 py-1';
-                                return `<div class="px-3 whitespace-pre-wrap ${cls}">${l.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>`;
+                                return `<div class="px-3 whitespace-pre-wrap ${cls}">${esc(l)}</div>`;
                             }).join('')}
                         </div>
                     </div>
@@ -1317,11 +1181,6 @@ const App = {
             </div>`;
         document.getElementById('diff-modal')?.remove();
         document.body.insertAdjacentHTML('beforeend', modalHtml);
-    },
-
-    async loadDiffSidebar() {
-        // Redirect legacy sidebar load to do nothing, as we moved logic to the main diff panel.
-        document.getElementById('sidebar-content').innerHTML = "<div class='text-gray-500 text-center mt-10'>Manage changes in the main Working Tree panel.</div>";
     },
 
     async loadDiffContent() {
@@ -1341,16 +1200,16 @@ const App = {
                 const checkIcon = type === 'staged' ? 'fa-circle-check text-green-500' : iconClass;
                 
                 // Discard button only for unstaged changes
-                const discardBtn = type === 'unstaged' ? `<button onclick="App.discardFile('${f}')" title="Discard Changes" class="opacity-0 group-hover:opacity-100 px-2 py-0.5 text-xs rounded bg-red-900/30 text-red-500 hover:bg-red-800 hover:text-white transition-all mr-1"><i class="fa-solid fa-trash-can"></i></button>` : '';
+                const discardBtn = type === 'unstaged' ? `<button onclick="App.discardFile(${arg(f)})" title="Discard Changes" class="opacity-0 group-hover:opacity-100 px-2 py-0.5 text-xs rounded bg-red-900/30 text-red-500 hover:bg-red-800 hover:text-white transition-all mr-1"><i class="fa-solid fa-trash-can"></i></button>` : '';
 
                 return `
                 <div class="flex justify-between items-center group hover:bg-slate-800/80 p-1.5 rounded transition-colors">
-                    <span class="text-slate-300 text-sm font-mono truncate flex items-center cursor-pointer hover:text-cyan-400" onclick="App.switchTab('code'); App.openFile('${f}')" title="Open in Editor">
-                        <i class="${checkIcon} mr-2"></i> ${f} ${badge}
+                    <span class="text-slate-300 text-sm font-mono truncate flex items-center cursor-pointer hover:text-cyan-400" onclick="App.switchTab('code'); App.openFile(${arg(f)})" title="Open in Editor">
+                        <i class="${checkIcon} mr-2"></i> ${esc(f)} ${badge}
                     </span>
                     <div class="flex items-center">
                         ${discardBtn}
-                        <button onclick="App.${type === 'staged' ? 'unstageFile' : 'stageFile'}('${f}')" title="${type === 'staged' ? 'Unstage' : 'Stage'}" class="opacity-0 group-hover:opacity-100 px-2 py-0.5 text-[10px] font-bold rounded ${type === 'staged' ? 'bg-amber-900/30 text-amber-500 hover:bg-amber-800' : 'bg-cyan-900/30 text-cyan-400 hover:bg-cyan-800'} hover:text-white transition-all shadow flex items-center gap-1">
+                        <button onclick="App.${type === 'staged' ? 'unstageFile' : 'stageFile'}(${arg(f)})" title="${type === 'staged' ? 'Unstage' : 'Stage'}" class="opacity-0 group-hover:opacity-100 px-2 py-0.5 text-[10px] font-bold rounded ${type === 'staged' ? 'bg-amber-900/30 text-amber-500 hover:bg-amber-800' : 'bg-cyan-900/30 text-cyan-400 hover:bg-cyan-800'} hover:text-white transition-all shadow flex items-center gap-1">
                             <i class="fa-solid ${type === 'staged' ? 'fa-minus' : 'fa-plus'} text-[8px]"></i> ${type === 'staged' ? 'Unstage' : 'Stage'}
                         </button>
                     </div>
@@ -1380,14 +1239,14 @@ const App = {
         let currentFile = null;
         
         diffData.diff.split('\n').forEach(line => {
-            if (line.startsWith('diff --deep ')) {
+            if (line.startsWith('diff --git ')) {
                 if (currentFile) files.push(currentFile);
                 currentFile = { name: line.split(' b/')[1], added: 0, deleted: 0, lines: [], minimap: [] };
             } else if (currentFile) {
                 let type = 'null';
                 if (line.startsWith('+') && !line.startsWith('+++')) { type = 'add'; currentFile.added++; }
                 else if (line.startsWith('-') && !line.startsWith('---')) { type = 'del'; currentFile.deleted++; }
-                else if (line.startsWith('@@')) type = 'header';
+                else if (line.startsWith('@@') || line.startsWith('index ')) type = 'header';
                 else if (line.startsWith('+++') || line.startsWith('---')) type = 'header';
                 else if (line.trim() !== '') type = 'mod';
                 
@@ -1414,7 +1273,7 @@ const App = {
             const minimapHtml = scaledMinimap.map(t => `<div class="minimap-line minimap-${t}"></div>`).join('');
 
             const codeHtml = file.lines.map(l => 
-                `<div class="diff-line ${l.type}"><span>${l.text.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</span></div>`
+                `<div class="diff-line ${l.type}"><span>${esc(l.text)}</span></div>`
             ).join('');
 
             const isBoth = App.isModifiedAfterStaging(file.name, staged, unstaged);
@@ -1430,15 +1289,15 @@ const App = {
                 
                 <div class="flex justify-between items-start mb-4 relative z-10">
                     <div class="truncate pr-4">
-                        <div class="text-[10px] font-bold text-cyan-500 uppercase tracking-widest mb-1 shadow-sm">${diffType}</div>
-                        <h4 class="text-lg font-bold text-white truncate group-hover:text-cyan-300 transition-colors cursor-pointer" onclick="App.switchTab('code'); App.openFile('${file.name}')">${filename}</h4>
+                        <div class="text-[10px] font-bold text-cyan-500 uppercase tracking-widest mb-1 shadow-sm">${esc(diffType)}</div>
+                        <h4 class="text-lg font-bold text-white truncate group-hover:text-cyan-300 transition-colors cursor-pointer" onclick="App.switchTab('code'); App.openFile(${arg(file.name)})">${esc(filename)}</h4>
                     </div>
                     <div class="flex flex-col items-end shrink-0">
                         <div class="bg-slate-900/80 border border-slate-700 px-2 py-1 rounded-lg flex items-center gap-2 font-mono text-xs font-bold mb-2">
                             <span class="text-green-400">+${file.added}</span>
                             <span class="text-red-400">-${file.deleted}</span>
                         </div>
-                        <button onclick="App.${isStaged ? 'unstageFile' : 'stageFile'}('${file.name}')" class="text-xs ${isStaged ? 'bg-amber-700/50 hover:bg-amber-600 text-amber-100' : 'bg-cyan-700/50 hover:bg-cyan-600 text-cyan-100'} px-3 py-1 rounded border ${isStaged ? 'border-amber-500/50' : 'border-cyan-500/50'} transition-colors shadow flex items-center gap-1">
+                        <button onclick="App.${isStaged ? 'unstageFile' : 'stageFile'}(${arg(file.name)})" class="text-xs ${isStaged ? 'bg-amber-700/50 hover:bg-amber-600 text-amber-100' : 'bg-cyan-700/50 hover:bg-cyan-600 text-cyan-100'} px-3 py-1 rounded border ${isStaged ? 'border-amber-500/50' : 'border-cyan-500/50'} transition-colors shadow flex items-center gap-1">
                             <i class="fa-solid ${isStaged ? 'fa-minus' : 'fa-plus'}"></i> ${isStaged ? 'Unstage' : 'Stage'}
                         </button>
                     </div>
@@ -1515,22 +1374,22 @@ const App = {
                 <div class="absolute top-0 right-0 w-32 h-32 bg-emerald-500/5 blur-[80px] rounded-full -mr-16 -mt-16 group-hover:bg-emerald-500/10 transition-colors"></div>
                 <div class="flex justify-between items-start mb-3 relative z-10">
                     <span class="flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-slate-500">
-                        <i class="fa-solid ${typeIcon}"></i> ${iss.type || 'task'}
+                        <i class="fa-solid ${typeIcon}"></i> ${esc(iss.type || 'task')}
                     </span>
                     <span class="px-2 py-0.5 rounded-md text-[9px] font-black border uppercase tracking-tighter ${pClass}">
-                        ${iss.priority || 'Medium'}
+                        ${esc(iss.priority || 'Medium')}
                     </span>
                 </div>
-                <h4 class="text-white font-bold text-sm mb-2 group-hover:text-emerald-400 transition-colors line-clamp-2">#${iss.id} ${iss.title}</h4>
+                <h4 class="text-white font-bold text-sm mb-2 group-hover:text-emerald-400 transition-colors line-clamp-2">#${iss.id} ${esc(iss.title)}</h4>
                 <div class="text-slate-500 text-xs line-clamp-2 font-mono opacity-80 mb-4 h-8">
-                    ${iss.description || iss.body || 'No description provided.'}
+                    ${esc(iss.description || iss.body || 'No description provided.')}
                 </div>
                 <div class="flex justify-between items-center relative z-10 pt-3 border-t border-slate-800/50">
                     <div class="flex items-center gap-2">
                         <div class="w-5 h-5 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center text-[10px] text-slate-400">
                             <i class="fa-solid fa-user-ninja"></i>
                         </div>
-                        <span class="text-[10px] text-slate-500 font-bold">${iss.author || 'AI Agent'}</span>
+                        <span class="text-[10px] text-slate-500 font-bold">${esc(iss.author || 'unknown')}</span>
                     </div>
                     <span class="text-[9px] text-slate-600 font-mono">${new Date(iss.created_at).toLocaleDateString()}</span>
                 </div>
@@ -1575,16 +1434,16 @@ const App = {
             const parts = desc.replace('[BUG]\n', '').split('\n\n');
             descriptionHtml = parts.map(p => {
                 const [label, ...val] = p.split(':\n');
-                return `<div class="mb-4"><label class="text-[10px] font-black text-red-500 uppercase tracking-widest block mb-1">${label}</label><div class="bg-slate-900/50 p-3 rounded-xl border border-slate-800/50 text-slate-300 font-mono text-xs">${val.join(':\n') || 'N/A'}</div></div>`;
+                return `<div class="mb-4"><label class="text-[10px] font-black text-red-500 uppercase tracking-widest block mb-1">${esc(label)}</label><div class="bg-slate-900/50 p-3 rounded-xl border border-slate-800/50 text-slate-300 font-mono text-xs">${esc(val.join(':\n') || 'N/A')}</div></div>`;
             }).join('');
         } else if (desc.startsWith('[FEATURE]')) {
             const parts = desc.replace('[FEATURE]\n', '').split('\n\n');
             descriptionHtml = parts.map(p => {
                 const [label, ...val] = p.split(':\n');
-                return `<div class="mb-4"><label class="text-[10px] font-black text-cyan-500 uppercase tracking-widest block mb-1">${label}</label><div class="bg-slate-900/50 p-3 rounded-xl border border-slate-800/50 text-slate-300 font-mono text-xs">${val.join(':\n') || 'N/A'}</div></div>`;
+                return `<div class="mb-4"><label class="text-[10px] font-black text-cyan-500 uppercase tracking-widest block mb-1">${esc(label)}</label><div class="bg-slate-900/50 p-3 rounded-xl border border-slate-800/50 text-slate-300 font-mono text-xs">${esc(val.join(':\n') || 'N/A')}</div></div>`;
             }).join('');
         } else {
-            descriptionHtml = `<div class="text-slate-300 font-mono text-sm leading-relaxed">${desc || '<span class="italic text-slate-600">No description provided.</span>'}</div>`;
+            descriptionHtml = `<div class="text-slate-300 font-mono text-sm leading-relaxed">${desc ? esc(desc) : '<span class="italic text-slate-600">No description provided.</span>'}</div>`;
         }
 
         // Timeline Rendering
@@ -1608,7 +1467,7 @@ const App = {
                     </div>
                     <div class="flex-1 -mt-0.5">
                         <div class="flex justify-between items-center mb-0.5">
-                            <span class="text-[10px] font-black text-slate-400 uppercase tracking-widest">${msg}</span>
+                            <span class="text-[10px] font-black text-slate-400 uppercase tracking-widest">${esc(msg)}</span>
                             <span class="text-[9px] font-mono text-slate-600">${ts}</span>
                         </div>
                     </div>
@@ -1621,11 +1480,11 @@ const App = {
                     <div class="p-6 border-b border-slate-800 bg-slate-800 flex justify-between items-start">
                         <div class="space-y-3">
                             <div class="flex items-center gap-3">
-                                <span class="font-black text-[10px] px-2 py-1 rounded-md border uppercase tracking-widest ${stateColor}">${iss.state}</span>
-                                <span class="font-black text-[10px] px-2 py-1 rounded-md border uppercase tracking-widest ${pClass}">${iss.priority || 'Medium'}</span>
+                                <span class="font-black text-[10px] px-2 py-1 rounded-md border uppercase tracking-widest ${stateColor}">${esc(iss.state)}</span>
+                                <span class="font-black text-[10px] px-2 py-1 rounded-md border uppercase tracking-widest ${pClass}">${esc(iss.priority || 'Medium')}</span>
                                 <span class="text-xs text-slate-500 font-mono">#${iss.id}</span>
                             </div>
-                            <h2 class="text-2xl font-black text-white tracking-tight">${iss.title}</h2>
+                            <h2 class="text-2xl font-black text-white tracking-tight">${esc(iss.title)}</h2>
                         </div>
                         <button onclick="document.getElementById('issue-detail-modal').remove()" class="bg-slate-700 hover:bg-slate-600 text-slate-400 hover:text-white w-10 h-10 rounded-full flex items-center justify-center transition-all"><i class="fa-solid fa-xmark"></i></button>
                     </div>
@@ -1648,7 +1507,7 @@ const App = {
 
                     <div class="p-6 bg-slate-800 border-t border-slate-700 flex justify-between items-center shrink-0">
                         <div class="flex gap-2">
-                            ${(iss.labels || []).map(l => `<span class="bg-slate-700 text-slate-400 px-2 py-1 rounded text-[10px] font-bold border border-slate-600">#${l}</span>`).join('')}
+                            ${(iss.labels || []).map(l => `<span class="bg-slate-700 text-slate-400 px-2 py-1 rounded text-[10px] font-bold border border-slate-600">#${esc(l)}</span>`).join('')}
                         </div>
                         <div class="flex gap-3">
                             ${isOpen 
@@ -1789,28 +1648,28 @@ const App = {
                 <div class="absolute top-0 right-0 w-32 h-32 bg-purple-500/5 blur-[80px] rounded-full -mr-16 -mt-16 group-hover:bg-purple-500/10 transition-colors"></div>
                 <div class="flex justify-between items-start mb-4 relative z-10">
                     <span class="px-2 py-0.5 rounded-md text-[9px] font-black border uppercase tracking-widest ${statusClass}">
-                        ${pr.state}
+                        ${esc(pr.state)}
                     </span>
                     <span class="text-[10px] text-slate-500 font-mono">#${pr.id}</span>
                 </div>
-                <h4 class="text-white font-bold text-sm mb-4 group-hover:text-purple-400 transition-colors line-clamp-1">${pr.title}</h4>
+                <h4 class="text-white font-bold text-sm mb-4 group-hover:text-purple-400 transition-colors line-clamp-1">${esc(pr.title)}</h4>
                 
                 <div class="flex items-center gap-3 mb-6 bg-slate-950/50 p-2 rounded-lg border border-slate-800/30">
                     <div class="flex flex-col items-center gap-1">
                         <span class="text-[8px] text-slate-600 font-black uppercase tracking-tighter">from</span>
-                        <span class="text-[10px] text-cyan-400 font-mono font-bold max-w-[80px] truncate">${pr.head}</span>
+                        <span class="text-[10px] text-cyan-400 font-mono font-bold max-w-[80px] truncate">${esc(pr.head)}</span>
                     </div>
                     <i class="fa-solid fa-arrow-right-long text-slate-700 text-[10px]"></i>
                     <div class="flex flex-col items-center gap-1">
                         <span class="text-[8px] text-slate-600 font-black uppercase tracking-tighter">into</span>
-                        <span class="text-[10px] text-slate-400 font-mono font-bold max-w-[80px] truncate">${pr.base}</span>
+                        <span class="text-[10px] text-slate-400 font-mono font-bold max-w-[80px] truncate">${esc(pr.base)}</span>
                     </div>
                 </div>
 
                 <div class="flex justify-between items-center pt-3 border-t border-slate-800/50 relative z-10">
                     <div class="flex items-center gap-2">
                         <div class="flex -space-x-2">
-                            <div class="w-6 h-6 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center text-[10px] text-slate-400" title="${pr.author || 'AI'}">
+                            <div class="w-6 h-6 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center text-[10px] text-slate-400" title="${esc(pr.author || 'unknown')}">
                                 <i class="fa-solid fa-user-astronaut"></i>
                             </div>
                             <div class="w-6 h-6 rounded-full bg-purple-900 border border-purple-700 flex items-center justify-center text-[8px] text-white font-black" title="Approvals">
@@ -1863,11 +1722,11 @@ const App = {
                         <div class="w-6 h-6 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center text-[10px] text-slate-500">
                             <i class="fa-solid fa-user-ninja"></i>
                         </div>
-                        <span class="text-xs font-black text-slate-300 tracking-tight">${r.reviewer}</span>
+                        <span class="text-xs font-black text-slate-300 tracking-tight">${esc(r.reviewer)}</span>
                     </div>
-                    <span class="text-[9px] font-black px-2 py-0.5 rounded border uppercase tracking-widest ${r.state === 'APPROVED' ? 'text-emerald-400 border-emerald-900/50 bg-emerald-900/10' : 'text-amber-400 border-amber-900/50 bg-amber-900/10'}">${r.state}</span>
+                    <span class="text-[9px] font-black px-2 py-0.5 rounded border uppercase tracking-widest ${r.state === 'APPROVED' ? 'text-emerald-400 border-emerald-900/50 bg-emerald-900/10' : 'text-amber-400 border-amber-900/50 bg-amber-900/10'}">${esc(r.state)}</span>
                 </div>
-                ${r.comment ? `<p class="text-xs text-slate-400 font-mono bg-slate-950/50 p-3 rounded-xl border border-slate-800/30">${r.comment}</p>` : ''}
+                ${r.comment ? `<p class="text-xs text-slate-400 font-mono bg-slate-950/50 p-3 rounded-xl border border-slate-800/30">${esc(r.comment)}</p>` : ''}
             </div>`).join('') : `<div class="text-slate-600 italic text-[10px] text-center p-6 bg-slate-900/50 rounded-2xl border border-dashed border-slate-800/50">Waiting for first review...</div>`;
 
         const modalHtml = `
@@ -1876,19 +1735,19 @@ const App = {
                     <div class="p-6 border-b border-slate-800 bg-slate-900/80 flex justify-between items-start shrink-0">
                         <div class="space-y-4 w-full mr-12">
                             <div class="flex items-center gap-3">
-                                <span class="font-black text-[10px] px-2 py-1 rounded-md border uppercase tracking-widest ${stateColor}">${pr.state}</span>
+                                <span class="font-black text-[10px] px-2 py-1 rounded-md border uppercase tracking-widest ${stateColor}">${esc(pr.state)}</span>
                                 <span class="text-[10px] text-slate-500 font-mono uppercase tracking-tighter">PR #${pr.id}</span>
                             </div>
-                            <h2 class="text-2xl font-black text-white tracking-tight">${pr.title}</h2>
+                            <h2 class="text-2xl font-black text-white tracking-tight">${esc(pr.title)}</h2>
                             <div class="flex items-center gap-3 bg-slate-950/80 p-3 rounded-2xl border border-slate-800 w-fit">
                                 <div class="flex flex-col items-center px-3 border-r border-slate-800/50">
                                     <span class="text-[8px] text-slate-600 font-black uppercase tracking-widest mb-1">Source</span>
-                                    <span class="text-xs font-mono font-bold text-cyan-400"><i class="fa-solid fa-code-branch mr-2 opacity-50"></i>${pr.head}</span>
+                                    <span class="text-xs font-mono font-bold text-cyan-400"><i class="fa-solid fa-code-branch mr-2 opacity-50"></i>${esc(pr.head)}</span>
                                 </div>
                                 <div class="px-2"><i class="fa-solid fa-arrow-right-long text-slate-700"></i></div>
                                 <div class="flex flex-col items-center px-3">
                                     <span class="text-[8px] text-slate-600 font-black uppercase tracking-widest mb-1">Target</span>
-                                    <span class="text-xs font-mono font-bold text-slate-400"><i class="fa-solid fa-code-merge mr-2 opacity-50"></i>${pr.base}</span>
+                                    <span class="text-xs font-mono font-bold text-slate-400"><i class="fa-solid fa-code-merge mr-2 opacity-50"></i>${esc(pr.base)}</span>
                                 </div>
                             </div>
                         </div>
@@ -1900,7 +1759,7 @@ const App = {
                             <h3 class="text-[10px] font-black text-slate-500 uppercase tracking-[0.2em] mb-3 flex items-center gap-2">
                                 <i class="fa-solid fa-align-left text-indigo-500"></i> Description
                             </h3>
-                            <div class="text-slate-300 bg-slate-900/50 p-5 rounded-2xl border border-slate-800 font-mono text-xs leading-relaxed whitespace-pre-wrap">${pr.desc || '<span class="italic text-slate-600">No description provided.</span>'}</div>
+                            <div class="text-slate-300 bg-slate-900/50 p-5 rounded-2xl border border-slate-800 font-mono text-xs leading-relaxed whitespace-pre-wrap">${pr.desc ? esc(pr.desc) : '<span class="italic text-slate-600">No description provided.</span>'}</div>
                         </div>
 
                         <div>
@@ -1915,22 +1774,22 @@ const App = {
                                                 <div class="w-7 h-7 rounded-full bg-slate-800 flex items-center justify-center text-[10px] text-slate-400 border border-slate-700">
                                                     <i class="fa-solid fa-user-ninja"></i>
                                                 </div>
-                                                <span class="text-xs font-black text-slate-200">@${t.author}</span>
+                                                <span class="text-xs font-black text-slate-200">@${esc(t.author)}</span>
                                             </div>
                                             ${t.resolved 
                                                 ? '<span class="text-[9px] font-black text-emerald-500 uppercase tracking-widest flex items-center gap-1"><i class="fa-solid fa-check-circle"></i> Resolved</span>'
                                                 : `<button onclick="App.resolvePRThread(${pr.id}, ${t.id})" class="text-[9px] font-black text-slate-500 hover:text-emerald-500 uppercase tracking-widest transition-colors">Mark Resolved</button>`
                                             }
                                         </div>
-                                        <p class="text-sm text-slate-300 ml-9 leading-relaxed font-mono">${t.text}</p>
+                                        <p class="text-sm text-slate-300 ml-9 leading-relaxed font-mono">${esc(t.text)}</p>
                                         
                                         <div class="mt-4 ml-9 space-y-3 border-l-2 border-slate-800 pl-4">
                                             ${(t.replies || []).map(r => `
                                                 <div class="text-xs">
                                                     <div class="flex items-center gap-2 mb-1">
-                                                        <span class="font-black text-slate-400">@${r.author}</span>
+                                                        <span class="font-black text-slate-400">@${esc(r.author)}</span>
                                                     </div>
-                                                    <p class="text-slate-500 font-mono">${r.text}</p>
+                                                    <p class="text-slate-500 font-mono">${esc(r.text)}</p>
                                                 </div>
                                             `).join('')}
                                             <div class="flex gap-2 mt-4 pt-2 border-t border-slate-800/50">
@@ -2000,9 +1859,9 @@ const App = {
         }
         
         const optStyle = 'style="background-color: #0b0f19; color: white;"';
-        const branchOpts = branchList.map(b => `<option value="${b}" ${b === this.state.workspace.branch ? 'selected' : ''} ${optStyle}>${b}</option>`).join('');
-        const targetOpts = branchList.map(b => `<option value="${b}" ${b === 'main' ? 'selected' : ''} ${optStyle}>${b}</option>`).join('');
-        const issueOpts = `<option value="" ${optStyle}>-- No Linked Issue --</option>` + openIssues.map(i => `<option value="${i.id}" ${optStyle}>#${i.id}: ${i.title}</option>`).join('');
+        const branchOpts = branchList.map(b => `<option value="${esc(b)}" ${b === this.state.workspace.branch ? 'selected' : ''} ${optStyle}>${esc(b)}</option>`).join('');
+        const targetOpts = branchList.map(b => `<option value="${esc(b)}" ${b === 'main' ? 'selected' : ''} ${optStyle}>${esc(b)}</option>`).join('');
+        const issueOpts = `<option value="" ${optStyle}>-- No Linked Issue --</option>` + openIssues.map(i => `<option value="${i.id}" ${optStyle}>#${i.id}: ${esc(i.title)}</option>`).join('');
 
         const modalHtml = `
             <div id="create-pr-modal" class="fixed inset-0 bg-black/60 backdrop-blur-md flex items-center justify-center z-[100] animate-in fade-in zoom-in-95 duration-200">
@@ -2128,609 +1987,14 @@ const App = {
         }
     },
 
-    async triggerMerge(b) { if(confirm(`Merge ${b}?`)){ if(await this.api('/api/merge','POST',{branch:b})) { this.toast(`Merged ${b}`); this.syncWorkspace(); this.loadGraph(); }}}
+    async triggerMerge(b) {
+        if (!confirm(`Merge ${b} into ${this.state.workspace.branch}?`)) return;
+        document.getElementById('branch-picker-modal')?.remove();
+        if (await this.api('/api/merge', 'POST', { branch: b })) this.toast(`Merged ${b}`);
+        this.syncWorkspace();
+        this.switchTab(this.state.tab);
+    }
 };
 
 window.onload = () => App.init();
 
-// ====================================================
-// DEEP STUDIO VSCODE ENGINE (EDITOR ONLY)
-// ====================================================
-const EditorApp = {
-    state: {
-        activeSidebarArea: 'explorer',
-        tabs: [], activeTab: null, activeGroup: 1,
-        models: {}, trees: {}, status: null,
-        editors: { 1: null, 2: null }, isSplit: false, debounceSaveTimer: null
-    },
-
-    async init() {
-        this.initMonaco();
-        await this.loadTree();
-        this.setupDragDrop();
-        document.addEventListener('click', (e) => {
-            if (!e.target.closest('#editor-context-menu')) {
-                const cx = document.getElementById('editor-context-menu');
-                if(cx) cx.classList.add('hidden');
-            }
-        });
-    },
-
-    initMonaco() {
-        require.config({ paths: { 'vs': 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.36.1/min/vs' }});
-        require(['vs/editor/editor.main'], () => {
-            const config = {
-                theme: 'vs-dark', automaticLayout: true, minimap: { enabled: true, renderCharacters: false },
-                bracketPairColorization: { enabled: true }, stickyScroll: { enabled: true }, folding: true,
-                guides: { indentation: true, bracketPairs: true }, smoothScrolling: true, fontLigatures: true,
-                cursorBlinking: "smooth", cursorSmoothCaretAnimation: "on", renderLineHighlight: "all",
-                wordWrap: "on", renderWhitespace: "all", glyphMargin: true, fontSize: 13, fontFamily: "Consolas, 'Courier New', monospace"
-            };
-            this.state.editors[1] = monaco.editor.create(document.getElementById('monaco-container-1'), config);
-            this.state.editors[2] = monaco.editor.create(document.getElementById('monaco-container-2'), config);
-            this.state.editors[1].onDidFocusEditorWidget(() => this.focusGroup(1));
-            this.state.editors[2].onDidFocusEditorWidget(() => this.focusGroup(2));
-            this.state.editors[1].onDidChangeModelContent(() => this.handleContentChange(1));
-            this.state.editors[2].onDidChangeModelContent(() => this.handleContentChange(2));
-            this.state.editors[1].onDidChangeCursorPosition((e) => this.updateCursorStatus(e.position));
-            this.state.editors[2].onDidChangeCursorPosition((e) => this.updateCursorStatus(e.position));
-            this.setupProviders();
-            this.setupKeybindings();
-        });
-    },
-
-    toggleSidebar(area) {
-        this.state.activeSidebarArea = area;
-        ['explorer', 'search', 'outline'].forEach(a => {
-            document.getElementById(`editor-view-${a}`)?.classList.add('hidden');
-            document.getElementById(`editor-activity-indicator-${a}`)?.classList.add('hidden');
-            const icons = document.querySelectorAll('.editor-activity-icon');
-            if(icons.length > 0) {
-              const icon = icons[['explorer', 'search', 'outline'].indexOf(a)];
-              if(icon) { icon.classList.remove('text-white'); icon.classList.add('text-slate-500'); }
-            }
-        });
-        document.getElementById(`editor-view-${area}`)?.classList.remove('hidden');
-        document.getElementById(`editor-activity-indicator-${area}`)?.classList.remove('hidden');
-        const icons = document.querySelectorAll('.editor-activity-icon');
-        if(icons.length > 0) {
-            const activeIcon = icons[['explorer', 'search', 'outline'].indexOf(area)];
-            if(activeIcon) { activeIcon.classList.remove('text-slate-500'); activeIcon.classList.add('text-white'); }
-        }
-    },
-
-    focusGroup(groupId) {
-        this.state.activeGroup = groupId;
-        const g1 = document.getElementById('editor-group-1');
-        const g2 = document.getElementById('editor-group-2');
-        if(g1) g1.style.opacity = groupId === 1 ? '1' : '0.8';
-        if (this.state.isSplit && g2) { g2.style.opacity = groupId === 2 ? '1' : '0.8'; }
-    },
-
-    async api(url, method = 'GET', body = null) { return App.api(url, method, body); },
-    toast(msg, err=false) { App.toast(msg, err); },
-    async loadTree() {
-        const [treeData, statusData] = await Promise.all([
-            this.api('/api/tree'),
-            this.api('/api/status')
-        ]);
-        if (!treeData || !treeData.tree) return;
-        this.state.trees = treeData.tree;
-        this.state.status = statusData || { unstaged: [], staged: [], modified: [], untracked: [], deleted: [] };
-        this.renderTree();
-    },
-
-    getFileIcon(filename) {
-        const ext = filename.split('.').pop().toLowerCase();
-        const icons = {
-            py: 'fa-brands fa-python text-[#3776ab]', js: 'fa-brands fa-js text-[#f7df1e]',
-            ts: 'fa-solid fa-code text-[#3178c6]', html: 'fa-brands fa-html5 text-[#e34f26]',
-            css: 'fa-brands fa-css3-alt text-[#1572b6]', json: 'fa-regular fa-file-lines text-[#cbcb41]',
-            yaml: 'fa-solid fa-file-lines text-[#cb171e]', md: 'fa-brands fa-markdown text-[#ffffff]',
-            c: 'fa-solid fa-c text-[#a8b9cc]', cpp: 'fa-solid fa-c text-[#00599c]',
-            java: 'fa-brands fa-java text-[#b07219]', go: 'fa-solid fa-g text-[#00add8]',
-            rust: 'fa-brands fa-rust text-[#dea584]', sh: 'fa-solid fa-terminal text-[#4ebb8e]',
-            bash: 'fa-solid fa-terminal text-[#4ebb8e]', php: 'fa-brands fa-php text-[#777bb4]',
-            rb: 'fa-solid fa-gem text-[#701516]', txt: 'fa-regular fa-file-lines text-[#cccccc]',
-            default: 'fa-regular fa-file-code text-[#cccccc]'
-        };
-        return icons[ext] || icons.default;
-    },
-
-    getGitStatusColor(path) {
-        if (!this.state.status) return '';
-        const { modified = [], untracked = [], deleted = [], staged = [] } = this.state.status;
-        if (staged.includes(path)) return 'text-[#4ea1df]'; 
-        if (untracked.includes(path)) return 'text-[#73c991]'; 
-        if (modified.includes(path)) return 'text-[#e2c08d]'; 
-        if (deleted.includes(path)) return 'text-[#f14c4c]'; 
-        return '';
-    },
-
-    getDirGitStatus(dirPath, node) {
-        let color = '';
-        const check = (n, currentPath) => {
-            if (n._type === 'dir') {
-                for(let k in n.children) check(n.children[k], n.children[k].path || `${currentPath}/${k}`);
-            } else {
-                const c = this.getGitStatusColor(n.path || currentPath);
-                if (c) color = c; 
-            }
-        };
-        check(node, dirPath);
-        return color;
-    },
-
-    renderTree() {
-        const renderNode = (nodeMap, name, depth = 0) => {
-            const node = nodeMap[name];
-            const isDir = node._type === 'dir';
-            const currentPath = node.path || (isDir ? name : ''); 
-            const isActive = this.state.activeTab === currentPath;
-            const indent = depth * 12;
-
-            if (isDir) {
-                let childHtml = '';
-                const sortedKeys = Object.keys(node.children).sort((a, b) => {
-                    const typeA = node.children[a]._type;
-                    const typeB = node.children[b]._type;
-                    if (typeA === typeB) return a.localeCompare(b);
-                    return typeA === 'dir' ? -1 : 1;
-                });
-                for (const key of sortedKeys) childHtml += renderNode(node.children, key, depth + 1);
-                
-                const dirColor = this.getDirGitStatus(currentPath, node) || 'text-slate-300';
-                return `
-                <div>
-                    <div class="cursor-pointer flex items-center py-[2px] hover:bg-slate-800/50 transition-colors" 
-                         style="padding-left: ${indent}px;"
-                         onclick="this.nextElementSibling.classList.toggle('hidden'); const i = this.querySelector('.fa-chevron-right, .fa-chevron-down'); if(i.classList.contains('fa-chevron-right')) { i.classList.replace('fa-chevron-right', 'fa-chevron-down'); } else { i.classList.replace('fa-chevron-down', 'fa-chevron-right'); }">
-                        <i class="fa-solid fa-chevron-right text-[8px] text-slate-500 w-4 text-center"></i>
-                        <span class="${dirColor} truncate">${name}</span>
-                    </div>
-                    <div class="hidden">
-                        ${childHtml}
-                    </div>
-                </div>`;
-            } else {
-                const iconClass = this.getFileIcon(name);
-                const fileColor = this.getGitStatusColor(currentPath) || (isActive ? 'text-white' : 'text-slate-300');
-                const activeBg = isActive ? 'bg-cyan-900/60' : '';
-                
-                return `
-                <div class="cursor-pointer flex items-center py-[2px] hover:bg-slate-800/50 transition-colors ${activeBg}" 
-                     style="padding-left: ${indent + 16}px;"
-                     onclick="EditorApp.openFile('${currentPath}')"
-                     oncontextmenu="EditorApp.showContextMenu(event, '${currentPath}', 'file')"
-                     draggable="true" ondragstart="event.dataTransfer.setData('text/plain', '${currentPath}')">
-                    <i class="${iconClass} w-5 text-center text-[10px]"></i> 
-                    <span class="${fileColor} truncate">${name}</span>
-                </div>`;
-            }
-        };
-
-        const rootKeys = Object.keys(this.state.trees).sort((a,b) => {
-            const typeA = this.state.trees[a]._type;
-            const typeB = this.state.trees[b]._type;
-            if (typeA === typeB) return a.localeCompare(b);
-            return typeA === 'dir' ? -1 : 1;
-        });
-
-        let html = '<div class="pt-1">';
-        for (const key of rootKeys) html += renderNode(this.state.trees, key);
-        html += '</div>';
-
-        const treeEl = document.getElementById('editor-explorer-tree');
-        if(treeEl) treeEl.innerHTML = html;
-    },
-
-    collapseAll() {
-        document.querySelectorAll('#editor-explorer-tree .fa-chevron-down').forEach(el => {
-            el.classList.replace('fa-chevron-down', 'fa-chevron-right');
-            el.closest('div').nextElementSibling.classList.add('hidden');
-        });
-    },
-    async openFile(path, group = null) {
-        if (!path) return;
-        const targetGroup = group || this.state.activeGroup;
-        
-        if (!this.state.tabs.includes(path)) {
-            this.state.tabs.push(path);
-        }
-        
-        this.state.activeTab = path;
-        this.renderTabs();
-        this.renderTree();
-        this.updateBreadcrumbs(path);
-        
-        const editor = this.state.editors[targetGroup];
-        if (!editor) return;
-
-        if (this.state.models[path]) {
-            editor.setModel(this.state.models[path].monacoModel);
-            this.updateCursorStatus(editor.getPosition());
-            return;
-        }
-
-        const data = await this.api(`/api/file?path=${encodeURIComponent(path)}`);
-        if (!data || data.error) return this.toast(`Failed to load ${path}`, true);
-
-        const ext = path.split('.').pop().toLowerCase();
-        const langs = { py: 'python', js: 'javascript', ts: 'typescript', html: 'html', css: 'css', json: 'json', yaml: 'yaml', md: 'markdown', c: 'c', cpp: 'cpp', java: 'java', go: 'go', rs: 'rust', sh: 'shell', php: 'php', rb: 'ruby', txt: 'plaintext' };
-        
-        const model = monaco.editor.createModel(data.isBinary ? `// System Note: ${data.content}` : data.content, langs[ext] || 'plaintext');
-        model.updateOptions({ tabSize: 4, insertSpaces: true });
-        
-        this.state.models[path] = { monacoModel: model, isBinary: !!data.isBinary, dirty: false };
-
-        editor.setModel(model);
-        if(data.isBinary) editor.updateOptions({ readOnly: true });
-        else editor.updateOptions({ readOnly: false });
-        
-        this.updateCursorStatus(editor.getPosition());
-    },
-
-    closeTab(path, e) {
-        if(e) e.stopPropagation();
-        this.state.tabs = this.state.tabs.filter(t => t !== path);
-        
-        if (this.state.activeTab === path) {
-            this.state.activeTab = this.state.tabs.length > 0 ? this.state.tabs[this.state.tabs.length - 1] : null;
-            if (this.state.activeTab) {
-                this.openFile(this.state.activeTab);
-            } else {
-                this.state.editors[1].setModel(null);
-                this.state.editors[2].setModel(null);
-                this.updateBreadcrumbs('');
-            }
-        }
-        this.renderTabs();
-    },
-
-    renderTabs() {
-        const tabsEl = document.getElementById('editor-tabs');
-        if (!tabsEl) return;
-        
-        tabsEl.innerHTML = this.state.tabs.map(path => {
-            const filename = path.split('/').pop();
-            const isActive = this.state.activeTab === path;
-            const icon = this.getFileIcon(filename);
-            const isDirty = this.state.models[path]?.dirty;
-            
-            return `
-            <div class="flex items-center min-w-[120px] max-w-[200px] h-full px-3 border-r border-slate-800 cursor-pointer group ${isActive ? 'editor-active-tab' : 'bg-slate-900 text-slate-500 hover:bg-slate-900/60 hover:text-slate-300'}"
-                 onclick="EditorApp.openFile('${path}')"
-                 onauxclick="if(event.button === 1) EditorApp.closeTab('${path}', event)"
-                 ondblclick="EditorApp.showCommandPalette('Rename: ${path}')">
-                <i class="${icon} text-[12px] mr-2"></i>
-                <span class="text-[12px] truncate flex-1">${filename}</span>
-                <div class="w-4 h-4 flex items-center justify-center ml-2 rounded hover:bg-white/10 ${isDirty ? 'visible' : 'invisible group-hover:visible'}" onclick="EditorApp.closeTab('${path}', event)">
-                    ${isDirty && !isActive ? '<div class="w-2 h-2 rounded-full bg-white"></div>' : '<i class="fa-solid fa-xmark text-[10px]"></i>'}
-                </div>
-            </div>`;
-        }).join('');
-    },
-
-    updateBreadcrumbs(path) {
-        const bc = document.getElementById('editor-breadcrumbs');
-        if(!bc) return;
-        if(!path) { bc.innerHTML = ''; return; }
-        const parts = path.split('/');
-        bc.innerHTML = parts.map((p, i) => `
-            <span class="${i === parts.length - 1 ? 'text-slate-300' : 'text-slate-500'}">${p}</span>
-            ${i < parts.length - 1 ? '<i class="fa-solid fa-chevron-right text-[8px] mx-1 opacity-50"></i>' : ''}
-        `).join('');
-    },
-
-    toggleSplit() {
-        this.state.isSplit = !this.state.isSplit;
-        const g2 = document.getElementById('editor-group-2');
-        const div = document.getElementById('editor-split-divider');
-        
-        if (this.state.isSplit) {
-            g2.classList.remove('hidden'); div.classList.remove('hidden');
-            const currentModel = this.state.editors[1].getModel();
-            if (currentModel) this.state.editors[2].setModel(currentModel);
-            this.focusGroup(2);
-        } else {
-            g2.classList.add('hidden'); div.classList.add('hidden');
-            this.focusGroup(1);
-        }
-    },
-    setupProviders() {
-        const langs = ['python', 'javascript', 'typescript', 'html', 'css', 'json', 'yaml', 'markdown', 'c', 'cpp', 'java', 'go', 'rust', 'shell', 'php', 'ruby'];
-        langs.forEach(lang => {
-            monaco.languages.registerCompletionItemProvider(lang, {
-                provideCompletionItems: (model, position) => {
-                    const word = model.getWordUntilPosition(position);
-                    const range = { startLineNumber: position.lineNumber, endLineNumber: position.lineNumber, startColumn: word.startColumn, endColumn: word.endColumn };
-                    return { suggestions: [
-                        { label: 'log', kind: monaco.languages.CompletionItemKind.Snippet, documentation: 'Log Snippet', insertText: (lang==='python' ? 'print($1)' : 'console.log($1);'), insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet, range }
-                    ]};
-                }
-            });
-            
-            monaco.languages.registerHoverProvider(lang, {
-                provideHover: (model, position) => {
-                    const word = model.getWordAtPosition(position);
-                    if (word && word.word.length > 3) {
-                        return { contents: [ { value: `**${word.word}**` }, { value: `Length: ${word.word.length} chars` } ] };
-                    }
-                }
-            });
-        });
-
-        const validate = (model, langId) => {
-            const markers = [];
-            const text = model.getValue();
-            const lines = text.split('\n');
-            lines.forEach((line, i) => {
-                const ln = i + 1;
-                if (langId === 'python' && line.match(/^(def|class|if|else|elif|try|except|for|while).*[^:]\s*$/)) {
-                    markers.push({ severity: monaco.MarkerSeverity.Error, startLineNumber: ln, startColumn: 1, endLineNumber: ln, endColumn: line.length + 1, message: "Missing colon ':'" });
-                }
-            });
-            monaco.editor.setModelMarkers(model, "linting", markers);
-            this.updateErrorStatus(markers.length, 0);
-        };
-
-        this.state.editors[1].onDidChangeModelContent(() => { const m = this.state.editors[1].getModel(); if(m) validate(m, m.getLanguageId()); });
-        this.state.editors[2].onDidChangeModelContent(() => { const m = this.state.editors[2].getModel(); if(m) validate(m, m.getLanguageId()); });
-    },
-
-    setupKeybindings() {
-        const bind = (editor) => {
-            editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => this.executeCommand('save'));
-            editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyP, () => this.showCommandPalette('>'));
-            editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyP, () => this.showCommandPalette(''));
-            editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Backslash, () => this.toggleSplit());
-            editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () => this.executeCommand('format'));
-        };
-        bind(this.state.editors[1]); bind(this.state.editors[2]);
-        
-        document.addEventListener('keydown', (e) => {
-            if (e.ctrlKey && e.key === 'p') { e.preventDefault(); this.showCommandPalette(''); }
-            if (e.ctrlKey && e.shiftKey && e.key === 'P') { e.preventDefault(); this.showCommandPalette('>'); }
-            if (e.ctrlKey && e.key === '\\') { e.preventDefault(); this.toggleSplit(); }
-            if (e.ctrlKey && e.key === 's') { e.preventDefault(); this.executeCommand('save'); }
-        });
-    },
-
-    async executeCommand(cmd) {
-        if (cmd === 'save') {
-           const path = this.state.activeTab;
-           if (!path || !this.state.models[path]) return;
-           const content = this.state.models[path].monacoModel.getValue();
-           const res = await this.api('/api/file/save', 'POST', { filepath: path, content });
-           if (res) {
-               this.state.models[path].dirty = false;
-               this.renderTabs();
-               this.toast("File saved");
-               await App.refreshStatus();
-           }
-        } else if (cmd === 'format') {
-           const path = this.state.activeTab;
-           if (!path || !this.state.models[path]) return;
-           this.toast("Formatting code (Browser-native)...");
-           const editor = this.state.editors[this.state.activeGroup];
-           if (editor) {
-               editor.getAction('editor.action.formatDocument').run().then(() => {
-                   this.toast("Formatting applied!");
-               });
-           }
-        }
-    },
-
-    handleContentChange(_) {
-        const path = this.state.activeTab;
-        if (!path || !this.state.models[path]) return;
-        this.state.models[path].dirty = true;
-        this.renderTabs();
-        
-        clearTimeout(this.state.debounceSaveTimer);
-        this.state.debounceSaveTimer = setTimeout(() => { this.executeCommand('save'); }, 1000);
-    },
-
-    updateCursorStatus(pos) {
-        const cursorEl = document.getElementById('editor-status-cursor');
-        if (cursorEl && pos) { cursorEl.innerText = `Ln ${pos.lineNumber}, Col ${pos.column}`; }
-        const model = this.state.editors[this.state.activeGroup]?.getModel();
-        if (model) {
-            const langEl = document.getElementById('editor-status-lang');
-            if (langEl) langEl.innerText = model.getLanguageId();
-        }
-    },
-    
-    updateErrorStatus(errors, warnings) {
-        const el = document.getElementById('editor-status-errors');
-        if (el) {
-            if (errors === 0 && warnings === 0) el.classList.add('hidden');
-            else {
-                el.classList.remove('hidden');
-                const eEl = document.getElementById('editor-status-error-count');
-                const wEl = document.getElementById('editor-status-warn-count');
-                if(eEl) eEl.innerText = errors;
-                if(wEl) wEl.innerText = warnings;
-            }
-        }
-    },
-
-    showCommandPalette(prefix = '>', selectAll = false) {
-        const pal = document.getElementById('editor-command-palette');
-        if(!pal) return;
-        pal.classList.remove('hidden');
-        const input = document.getElementById('editor-cmd-input');
-        input.value = prefix;
-        input.focus();
-        if (selectAll) input.select();
-        this.filterCommandPalette();
-
-        input.oninput = () => this.filterCommandPalette();
-        input.onkeydown = (e) => {
-            if (e.key === 'Escape') { pal.classList.add('hidden'); } 
-            else if (e.key === 'Enter') {
-                const active = document.querySelector('.editor-cmd-item.bg-cyan-600');
-                if (active) active.click();
-            } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                e.preventDefault();
-                const items = Array.from(document.querySelectorAll('.editor-cmd-item'));
-                if (!items.length) return;
-                let idx = items.findIndex(el => el.classList.contains('bg-cyan-600'));
-                if (idx >= 0) items[idx].classList.remove('bg-cyan-600', 'text-white');
-                idx = e.key === 'ArrowDown' ? (idx + 1) % items.length : (idx - 1 < 0 ? items.length - 1 : idx - 1);
-                items[idx].classList.add('bg-cyan-600', 'text-white');
-                items[idx].scrollIntoView({ block: 'nearest' });
-            }
-        };
-    },
-
-    filterCommandPalette() {
-        const input = document.getElementById('editor-cmd-input').value;
-        const resEl = document.getElementById('editor-cmd-results');
-        
-        let html = '';
-        if (input.startsWith('Rename:')) {
-             html = '<div class="px-3 py-1 text-slate-400 text-xs">Press Enter to rename (Mock)</div>';
-        } else if (input.startsWith('>')) {
-            const query = input.slice(1).trim().toLowerCase();
-            const commands = [
-                { label: 'File: Save', cmd: () => this.executeCommand('save') },
-                { label: 'File: New File', cmd: () => this.newFile() },
-                { label: 'File: New Folder', cmd: () => this.newFolder() },
-                { label: 'Format Document', cmd: () => this.executeCommand('format') },
-                { label: 'View: Toggle Split Editor', cmd: () => this.toggleSplit() },
-                { label: 'View: Explorer', cmd: () => this.toggleSidebar('explorer') },
-                { label: 'View: Search', cmd: () => this.toggleSidebar('search') }
-            ];
-            
-            const filtered = commands.filter(c => c.label.toLowerCase().includes(query));
-            html = filtered.map((c, i) => `
-                <div class="editor-cmd-item cursor-pointer px-3 py-[6px] flex items-center ${i === 0 ? 'bg-cyan-600 text-white' : 'hover:bg-slate-800/50'}"
-                     onclick="document.getElementById('editor-command-palette').classList.add('hidden'); EditorApp.executeCommandObj(${i})">
-                    ${c.label}
-                </div>
-            `).join('');
-            this._cmdRefs = filtered;
-        } else {
-            const query = input.trim().toLowerCase();
-            const files = [];
-            const collect = (node, path) => {
-                if (node._type === 'dir') { for(let k in node.children) collect(node.children[k], node.children[k].path || `${path}/${k}`); }
-                else files.push(node.path || path);
-            };
-            for(let k in this.state.trees) collect(this.state.trees[k], this.state.trees[k].path || k);
-            
-            const filtered = files.filter(f => f.toLowerCase().includes(query)).slice(0, 50);
-            html = filtered.map((f, i) => `
-                <div class="editor-cmd-item cursor-pointer px-3 py-[6px] flex items-center ${i === 0 ? 'bg-cyan-600 text-white' : 'hover:bg-slate-800/50'}"
-                     onclick="document.getElementById('editor-command-palette').classList.add('hidden'); EditorApp.openFile('${f}')">
-                    <i class="${this.getFileIcon(f)} w-5 text-center mr-2 text-[12px]"></i>
-                    ${f.split('/').pop()} <span class="text-[10px] text-slate-500 ml-2">${f}</span>
-                </div>
-            `).join('');
-        }
-        resEl.innerHTML = html || '<div class="px-3 py-1 text-slate-500 text-xs">No matching results</div>';
-    },
-
-    executeCommandObj(idx) {
-        if (this._cmdRefs && this._cmdRefs[idx]) this._cmdRefs[idx].cmd();
-    },
-
-    updateOutline() {
-        const path = this.state.activeTab;
-        if (!path || !this.state.models[path]) return;
-        const model = this.state.models[path].monacoModel;
-        const text = model.getValue();
-        const lang = model.getLanguageId();
-        
-        let regex = null;
-        if (lang === 'python') regex = /^(def|class)\s+([a-zA-Z0-9_]+)/gm;
-        if (lang === 'javascript' || lang === 'typescript') regex = /(function|class)\s+([a-zA-Z0-9_]+)/gm;
-        if (lang === 'java' || lang === 'php') regex = /(class|interface|function)\s+([a-zA-Z0-9_]+)/gm;
-        
-        const outlineEl = document.getElementById('editor-outline-tree');
-        if (!outlineEl) return;
-        
-        if (!regex) {
-           outlineEl.innerHTML = '<div class="text-slate-500 p-2 text-xs">Outline not supported for this language.</div>';
-           return;
-        }
-        
-        let match;
-        let html = '';
-        while ((match = regex.exec(text)) !== null) {
-            const type = match[1];
-            const name = match[2];
-            const icon = (type === 'class' || type === 'interface') ? 'fa-solid fa-cubes text-[#e2c08d]' : 'fa-solid fa-cube text-[#b180d7]';
-            const pos = model.getPositionAt(match.index);
-            html += `
-                <div class="cursor-pointer hover:bg-slate-800/50 py-[2px] px-4 flex items-center truncate text-slate-300" 
-                     onclick="EditorApp.state.editors[EditorApp.state.activeGroup].revealPositionInCenter({lineNumber: ${pos.lineNumber}, column: ${pos.column}}); EditorApp.state.editors[EditorApp.state.activeGroup].setPosition({lineNumber: ${pos.lineNumber}, column: ${pos.column}});">
-                    <i class="${icon} w-5 text-center text-[10px] mr-1"></i> ${name}
-                </div>
-            `;
-        }
-        
-        outlineEl.innerHTML = html || '<div class="text-slate-500 p-2 text-xs">No symbols found</div>';
-    },
-
-    showContextMenu(e, path, type) {
-        e.preventDefault(); e.stopPropagation();
-        const menu = document.getElementById('editor-context-menu');
-        menu.style.left = `${e.pageX}px`; menu.style.top = `${e.pageY}px`;
-        menu.classList.remove('hidden');
-        menu.innerHTML = `
-            <div class="hover:bg-cyan-600 hover:text-white px-6 py-1 cursor-pointer transition-colors" onclick="EditorApp.newFile('${path}')">New File</div>
-            <div class="hover:bg-cyan-600 hover:text-white px-6 py-1 cursor-pointer transition-colors" onclick="EditorApp.newFolder('${path}')">New Folder</div>
-            <div class="h-[1px] bg-slate-700 my-1"></div>
-            <div class="hover:bg-cyan-600 hover:text-white px-6 py-1 cursor-pointer transition-colors" onclick="EditorApp.showCommandPalette('Rename: ${path}')">Rename</div>
-            <div class="hover:bg-[#f14c4c] hover:text-white px-6 py-1 cursor-pointer text-[#f14c4c] transition-colors" onclick="EditorApp.deletePath('${path}')">Delete</div>
-            <div class="h-[1px] bg-slate-700 my-1"></div>
-            <div class="hover:bg-cyan-600 hover:text-white px-6 py-1 cursor-pointer transition-colors" onclick="navigator.clipboard.writeText('${path}'); EditorApp.toast('Copied path')">Copy Path</div>
-        `;
-    },
-
-    async deletePath(path) {
-        document.getElementById('editor-context-menu').classList.add('hidden');
-        if(confirm(`Are you sure you want to delete ${path}?`)) this.toast(`Mock Delete: ${path}`);
-    },
-    
-    async newFile(basePath = '') {
-        document.getElementById('editor-context-menu').classList.add('hidden');
-        const name = prompt("File Name:");
-        if (name) {
-            const path = (basePath ? basePath + '/' : '') + name;
-            const res = await this.api('/api/item/create', 'POST', { path, type: 'file' });
-            if (res) {
-                await this.loadTree();
-                this.openFile(path);
-            }
-        }
-    },
-    async newFolder(basePath = '') {
-        document.getElementById('editor-context-menu').classList.add('hidden');
-        const name = prompt("Folder Name:");
-        if (name) {
-            const path = (basePath ? basePath + '/' : '') + name;
-            const res = await this.api('/api/item/create', 'POST', { path, type: 'folder' });
-            if (res) await this.loadTree();
-        }
-    },
-
-    setupDragDrop() {
-        let isResizing = false;
-        const divider = document.getElementById('editor-split-divider');
-        const g1 = document.getElementById('editor-group-1');
-        
-        if (divider && g1) {
-            divider.onmousedown = (e) => { isResizing = true; };
-            document.onmousemove = (e) => {
-                if (!isResizing) return;
-                const newWidth = e.clientX - 300; 
-                if(newWidth > 100) g1.style.flex = `0 0 ${newWidth}px`;
-            };
-            document.onmouseup = () => { if(isResizing) { isResizing = false; this.state.editors[1].layout(); this.state.editors[2].layout(); } };
-        }
-        setInterval(() => this.updateOutline(), 3000);
-    }
-};

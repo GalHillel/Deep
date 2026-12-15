@@ -9,7 +9,6 @@ and validates tree integrity after each step.
 import random
 import string
 from pathlib import Path
-import pytest
 from deep.cli.main import main
 from deep.storage.objects import read_object, Tree, Commit, Blob
 from deep.core.repository import DEEP_DIR
