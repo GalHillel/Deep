@@ -38,7 +38,7 @@ docker run --name "$name-client" --network "$name" -v "$name:/shared" \
         DEEP_MONITOR= python /check/report.py /tmp/exec.log /tmp/monitor.log'
 
 echo "== the Git server checks what it received"
-docker exec "$name-server" bash -euc '
+docker exec -u git "$name-server" bash -euc '
     for name in https ssh; do
         git -C /srv/git/$name.git fsck --full --strict
         for branch in main feature; do
