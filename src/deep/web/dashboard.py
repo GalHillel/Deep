@@ -17,6 +17,7 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Any, Callable, ClassVar, Dict, Set
 from urllib.parse import parse_qsl, urlsplit
 
@@ -179,11 +180,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._call(POST[path], body)
 
 
+class StudioServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        """Bind without looking up the host name, which takes seconds on some systems."""
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def create_server(repo_root: Path, host: str = "127.0.0.1", port: int = 9000) -> ThreadingHTTPServer:
     """Bind the server; ``port`` 0 picks a free one."""
     handler = type("Handler", (DashboardHandler,), {"repo_root": repo_root.resolve()})
-    server = ThreadingHTTPServer((host, port), handler)
-    server.daemon_threads = True
+    server = StudioServer((host, port), handler)
     bound = server.server_address[1]
     handler.hosts = {f"{name}:{bound}" for name in {host, "127.0.0.1", "localhost"}}  # type: ignore[attr-defined]
     return server

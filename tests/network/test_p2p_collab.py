@@ -4,8 +4,11 @@ tests.test_p2p_collab
 Peers find each other and verify signed presence messages.
 """
 
-import pytest
+import socket
+import struct
 import time
+
+import pytest
 from deep.core.repository import init_repo
 from deep.network.p2p import P2PEngine
 
@@ -19,7 +22,24 @@ def p2p_repos(tmp_path):
     return repo1, repo2
 
 
+def multicast_works():
+    """Some build machines and firewalls do not deliver multicast."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver, \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        receiver.settimeout(2)
+        try:
+            receiver.bind(("", 0))
+            receiver.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                struct.pack("4s4s", socket.inet_aton("239.255.255.250"), b"\0\0\0\0"))
+            sender.sendto(b"probe", ("239.255.255.250", receiver.getsockname()[1]))
+            return receiver.recv(16) == b"probe"
+        except OSError:
+            return False
+
+
 def test_p2p_presence_propagation(p2p_repos):
+    if not multicast_works():
+        pytest.skip("no multicast on this network")
     r1, r2 = p2p_repos
     e1 = P2PEngine(r1 / ".deep")
     e2 = P2PEngine(r2 / ".deep")
