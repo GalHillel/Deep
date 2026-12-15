@@ -1,8 +1,8 @@
 # Installing Deep
 
 Deep needs Python 3.9 or newer (`python --version`). It has two small
-dependencies, `rich` and `PyYAML`, and no compiled code of its own. A `git`
-program is not needed. `ssh` is needed for SSH remotes only; Windows 10 and
+dependencies, `rich` and `PyYAML`, and no compiled code of its own. Git is not
+needed, neither the program nor a library. `ssh` is needed for SSH remotes only; Windows 10 and
 later, macOS and most Linux distributions include it.
 
 ## With pipx (recommended)
@@ -13,13 +13,13 @@ later, macOS and most Linux distributions include it.
 ```console
 python -m pip install --user pipx
 python -m pipx ensurepath        # then open a new terminal
-pipx install https://github.com/GalHillel/Deep/releases/download/v0.9.0/deep_vcs-0.9.0-py3-none-any.whl
+pipx install https://github.com/GalHillel/Deep/releases/download/v0.10.0/deep_vcs-0.10.0-py3-none-any.whl
 deep version
 ```
 
 | | |
 |---|---|
-| Update | `pipx install --force` with the address of the newer wheel |
+| Update | `pipx install --force`, or `uv tool install --force`, with the address of the newer wheel |
 | Remove | `pipx uninstall deep-vcs` |
 | The development version | `pipx install git+https://github.com/GalHillel/Deep.git` |
 
@@ -31,7 +31,7 @@ same if you use [uv](https://docs.astral.sh/uv/).
 ## With pip
 
 ```console
-python -m pip install https://github.com/GalHillel/Deep/releases/download/v0.9.0/deep_vcs-0.9.0-py3-none-any.whl
+python -m pip install https://github.com/GalHillel/Deep/releases/download/v0.10.0/deep_vcs-0.10.0-py3-none-any.whl
 ```
 
 If `deep` is not found afterwards, the directory for Python scripts is not on
@@ -43,7 +43,7 @@ Completion, go-to-definition and formatting of Python files in the web editor
 need two more packages:
 
 ```console
-pipx install "deep-vcs[studio] @ https://github.com/GalHillel/Deep/releases/download/v0.9.0/deep_vcs-0.9.0-py3-none-any.whl"
+pipx install "deep-vcs[studio] @ https://github.com/GalHillel/Deep/releases/download/v0.10.0/deep_vcs-0.10.0-py3-none-any.whl"
 ```
 
 ## From source

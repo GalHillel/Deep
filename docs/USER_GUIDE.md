@@ -4,7 +4,7 @@ If you know Git, you know most of this already. The differences are listed in
 [Migrating from Git](migrating-from-git.md#what-is-different).
 
 - [Setting up](#setting-up) · [Committing](#committing) · [Branches](#branches) ·
-  [Conflicts](#conflicts) · [Rebase](#rebase) · [Remotes](#remotes) · [Stash](#stash) ·
+  [Conflicts](#conflicts) · [Rebase](#rebase) · [Single commits](#single-commits) · [Remotes](#remotes) · [Stash](#stash) ·
   [Undoing](#undoing) · [Looking at history](#looking-at-history) ·
   [Revisions](#naming-a-commit)
 - [Upkeep](#upkeep) · [Ignoring files](#ignoring-files) · [Hooks](#hooks) · [Plugins](#plugins) ·
@@ -84,6 +84,19 @@ This replays your commits on top of `main`. It is all or nothing: if a commit
 does not apply, Deep names the conflicting files and the branch stays where it
 was. Merge instead in that case. There is no interactive rebase.
 
+## Single commits
+
+```console
+deep cherry-pick a1b2c3d        # apply what that commit changed, here
+deep cherry-pick -x a1b2c3d     # and name the original in the message
+deep revert a1b2c3d             # a new commit that takes the change back
+deep revert -m 1 HEAD           # take back a merge, seen from the branch it was merged into
+```
+
+A conflict works like that of a merge: edit, `deep add`, `deep commit`, or give up
+with `--abort`. Several commits are applied in the given order; if one stops, Deep
+lists those that are still waiting.
+
 ## Remotes
 
 ```console
@@ -137,6 +150,7 @@ If `pop` runs into a conflict, the stash is kept.
 | throw away my edits to a file | `deep checkout -- notes.txt` |
 | undo the last commit, keep the changes staged | `deep reset --soft HEAD~1` |
 | undo the last commit, merge, reset or rebase | `deep rollback` |
+| undo a commit that others already have | `deep revert COMMIT` |
 | make everything match a commit, losing local edits | `deep reset --hard COMMIT` |
 
 `rollback` reads the write-ahead log, so it goes back to where the branch was
@@ -209,7 +223,10 @@ python -m pytest -q
 A hook named with `.py`, such as `pre-commit.py`, runs with Deep's own Python on
 every system. Otherwise, on Linux and macOS the file must be executable. Windows
 also accepts `.bat`, `.cmd` and `.exe`, and runs a file that starts with
-`#!/bin/sh` if a shell is installed.
+`#!/bin/sh` if a shell is installed; `.py` hooks need nothing else.
+
+Hooks, plugins and pipelines are your programs. Deep still refuses to start
+`git` or another version control program from a pipeline.
 
 ## Plugins
 
@@ -269,7 +286,7 @@ Without a value it prints the current one.
 
 | Key | Meaning |
 |---|---|
-| `user.name`, `user.email` | Author of your commits |
+| `user.name`, `user.email` | Author of your commits. If they are not set, Deep reads them from `~/.gitconfig` if that file exists |
 | `remote.NAME.url` | Address of a remote |
 | `branch.NAME.remote`, `branch.NAME.merge` | What a branch tracks |
 

@@ -21,7 +21,8 @@ directory; do not create one and do not run `git`.
 Conflicts: `deep merge` writes `<<<<<<< OURS` markers and exits with 1. Edit the
 files, `deep add` them and `deep commit -m`, or give up with `deep merge --abort`.
 
-Undo: `deep rollback` undoes the last commit, merge, rebase or reset.
+Undo: `deep rollback` undoes the last commit, merge, rebase or reset. For a commit
+that was already pushed use `deep revert COMMIT`.
 
 Ask before: `deep push --force`, `deep reset --hard`, `deep checkout -- FILE`,
 `deep branch -D`, `deep stash drop`.
@@ -29,5 +30,6 @@ Ask before: `deep push --force`, `deep reset --hard`, `deep checkout -- FILE`,
 Never edit or delete anything in `.deep`. If a command reports a damaged
 repository, stop and show the output of `deep fsck`.
 
-Not available: cherry-pick, revert, interactive rebase, `add -p`, submodules.
+Also available: `deep cherry-pick COMMIT`, `deep stash`, `deep stash pop`.
+Not available: interactive rebase, `add -p`, `bisect`, worktrees, submodules, LFS.
 ```
