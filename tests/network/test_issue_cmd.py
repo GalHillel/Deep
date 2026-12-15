@@ -8,10 +8,9 @@ import unittest
 from unittest.mock import patch, MagicMock
 import json
 import io
-import time
 from pathlib import Path
 from deep.commands import issue_cmd
-from deep.core.issue import IssueManager, Issue
+from deep.core.issue import IssueManager
 import deep.utils.network as net
 
 class TestIssueCmd(unittest.TestCase):
@@ -25,25 +24,22 @@ class TestIssueCmd(unittest.TestCase):
         self.args.description = None
 
     @patch("deep.utils.network.Config")
-    def test_get_github_remote_https(self, mock_config):
-        mock_instance = mock_config.return_value
-        # Mock the raw config content since get_github_remote reads it directly
-        with patch("pathlib.Path.read_text") as mock_read, patch("pathlib.Path.exists", return_value=True):
-            mock_read.return_value = '[remote "origin"]\n  url = https://github.com/owner/repo.git'
-            result = net.get_github_remote(self.repo_root)
-            self.assertEqual(result, "owner/repo")
+    def test_get_github_remote(self, mock_config):
+        for url, expected in {
+            "https://github.com/owner/repo.git": "owner/repo",
+            "https://user@github.com/owner/repo": "owner/repo",
+            "git@github.com:owner/repo.git": "owner/repo",
+            "ssh://git@github.com/owner/repo.git": "owner/repo",
+            "https://gitlab.com/owner/repo.git": None,
+            "https://evil.example/github.com/owner/repo": None,
+            None: None,
+        }.items():
+            mock_config.return_value.get.return_value = url
+            self.assertEqual(net.get_github_remote(self.repo_root), expected, url)
 
-    @patch("deep.utils.network.Config")
-    def test_get_github_remote_ssh(self, mock_config):
-        with patch("pathlib.Path.read_text") as mock_read, patch("pathlib.Path.exists", return_value=True):
-            mock_read.return_value = '[remote "origin"]\n  url = git@github.com:owner/repo.git'
-            result = net.get_github_remote(self.repo_root)
-            self.assertEqual(result, "owner/repo")
-
-    @patch("os.environ.get")
-    def test_get_token(self, mock_env_get):
-        mock_env_get.side_effect = lambda k: "fake-token" if k in ["GH_TOKEN", "DEEP_TOKEN"] else None
-        self.assertEqual(net.get_token(), "fake-token")
+    def test_get_token(self):
+        with patch.dict("os.environ", {"GH_TOKEN": "fake-token"}):
+            self.assertEqual(net.get_token(), "fake-token")
 
     @patch("urllib.request.urlopen")
     @patch("deep.utils.network.get_token")

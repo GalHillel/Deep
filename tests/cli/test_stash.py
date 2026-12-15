@@ -10,9 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from deep.core.repository import DEEP_DIR
 from deep.cli.main import main
-from deep.core.errors import DeepCLIException
 
 
 @pytest.fixture()
@@ -88,6 +86,8 @@ def test_stash_pop_with_conflict(repo_with_commit: Path, capsys: pytest.CaptureF
         main(["stash", "pop"])
     assert exc.value.code == 1
     
-    # Check that it kept OURS (v3)
+    # Both sides are in the file, and the stash is kept
     content = f.read_text(encoding="utf-8")
-    assert content == "v3"
+    assert "v3" in content and "v2" in content and "<<<<<<<" in content
+    main(["stash", "list"])
+    assert "stash@{0}" in capsys.readouterr().out

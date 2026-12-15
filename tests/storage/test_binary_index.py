@@ -1,16 +1,8 @@
-from pathlib import Path
-import os
-import shutil
-from deep.storage.index import read_index, write_index, DeepIndexEntry, DeepIndex
 from deep.core.repository import DEEP_DIR
+from deep.storage.index import read_index, write_index
 
-def test_binary_index_migration():
-    # Setup temp repo
-    tmp_path = Path("tmp_test_index").resolve()
-    if tmp_path.exists():
-        shutil.rmtree(tmp_path)
-    tmp_path.mkdir()
-    
+
+def test_binary_index_migration(tmp_path):
     dg_dir = tmp_path / DEEP_DIR
     dg_dir.mkdir()
     
@@ -47,7 +39,3 @@ def test_binary_index_migration():
     # 4. Read it again (binary DPIX)
     index2 = read_index(dg_dir)
     assert index2.entries == index.entries
-    print("Binary index migration and round-trip: SUCCESS")
-
-if __name__ == "__main__":
-    test_binary_index_migration()

@@ -1,5 +1,3 @@
-import pytest
-from .conftest import run_deep
 
 def test_maintenance_flow(repo_factory):
     """Test doctor, fsck, gc, repack, and maintenance."""

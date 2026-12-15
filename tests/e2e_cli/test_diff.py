@@ -1,5 +1,3 @@
-import pytest
-from pathlib import Path
 
 def test_diff_working_staged_commit(repo_factory):
     """Test diff in various states (working, staged, branch)."""

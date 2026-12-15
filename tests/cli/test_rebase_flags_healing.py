@@ -1,6 +1,5 @@
 import subprocess
 import pytest
-from pathlib import Path
 
 def run_deep(repo_dir, args):
     """Run a deep command and return the result."""
@@ -72,8 +71,8 @@ def test_rebase_continue_no_active(repo):
 def test_rebase_interactive_stub(repo):
     """Test -i (interactive) placeholder."""
     res = run_deep(repo, ["rebase", "-i", "HEAD"])
-    assert res.returncode == 0
-    assert "not supported" in res.stdout
+    assert res.returncode == 1
+    assert "not supported" in res.stderr
 
 def test_rebase_no_args(repo):
     """Test rebase without arguments."""

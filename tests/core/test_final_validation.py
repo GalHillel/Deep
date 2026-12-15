@@ -1,11 +1,8 @@
-import os
-import sys
 import tempfile
 import pytest
 from pathlib import Path
 from deep.cli.main import main
 import builtins
-import io
 
 @pytest.fixture
 def repo(monkeypatch):
@@ -86,7 +83,6 @@ def test_add_after_merge_zero_files_staged(repo, monkeypatch):
     run_cmd("checkout", "main")
     run_cmd("merge", "feat")
     
-    from deep.storage.index import read_index
     from deep.core.status import compute_status
     status = compute_status(repo)
     # The fix ensures that computing status right after merge shows no staged files.

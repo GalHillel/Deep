@@ -4,7 +4,6 @@ import subprocess, sys, os, zlib
 import pytest
 
 from deep.core.repository import DEEP_DIR
-from deep.utils.utils import hash_bytes
 
 
 @pytest.fixture
@@ -24,13 +23,12 @@ def test_object_quarantine(resilience_repo):
     
     # Identify the blob SHA
     from deep.core.refs import resolve_head
-    from deep.storage.objects import read_object, Commit
+    from deep.storage.objects import read_object
     dg_dir = repo / DEEP_DIR
     sha = resolve_head(dg_dir)
     commit = read_object(dg_dir / "objects", sha)
-    from deep.web.dashboard import _tree_entries_flat
-    entries = _tree_entries_flat(dg_dir / "objects", commit.tree_sha)
-    blob_sha = list(entries.values())[0]
+    from deep.core.worktree import commit_files
+    blob_sha = commit_files(dg_dir / "objects", sha)["f.txt"][1]
     
     # Corrupt the blob file on disk
     from deep.storage.objects import _object_path

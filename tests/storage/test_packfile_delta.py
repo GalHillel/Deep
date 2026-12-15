@@ -3,8 +3,7 @@ import hashlib
 import io
 import struct
 import zlib
-from pathlib import Path
-from deep.objects.packfile import PackfileParser
+from deep.objects.packfile import parse_packfile
 
 def create_packfile_with_deltas():
     # 1. Base Blob
@@ -84,19 +83,9 @@ def create_packfile_with_deltas():
 def test_packfile_parsing_with_deltas():
     pack_data, base_expected, ofs_expected, ref_expected = create_packfile_with_deltas()
     
-    stream = io.BytesIO(pack_data)
-    parser = PackfileParser(stream)
-    results = parser.parse()
+    results = list(parse_packfile(pack_data))
     
     assert len(results) == 3
     assert results[0] == ("blob", base_expected)
     assert results[1] == ("blob", ofs_expected)
     assert results[2] == ("blob", ref_expected)
-
-if __name__ == "__main__":
-    try:
-        test_packfile_parsing_with_deltas()
-        print("Test passed!")
-    except Exception as e:
-        import traceback
-        traceback.print_exc()

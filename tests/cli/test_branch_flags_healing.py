@@ -1,7 +1,5 @@
 import subprocess
 import pytest
-import os
-from pathlib import Path
 
 def run_deep(repo_dir, args):
     """Run a deep command and return the result."""

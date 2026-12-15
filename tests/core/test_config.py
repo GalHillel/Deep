@@ -6,14 +6,11 @@ Tests for the configuration system (`.deepconfig` / `.deep/config`).
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
 
-from deep.core.config import Config
 from deep.cli.main import main
-from deep.core.errors import DeepCLIException
 
 
 @pytest.fixture()

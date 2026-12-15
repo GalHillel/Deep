@@ -1,5 +1,4 @@
 import time
-import pytest
 
 def test_p2p_mesh_sync(repo_factory):
     """Sync across 3 isolated nodes."""

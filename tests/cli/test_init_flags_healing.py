@@ -1,7 +1,4 @@
 import subprocess
-import os
-import shutil
-import pytest
 from pathlib import Path
 
 def get_head_content(repo_dir: Path, bare: bool = False) -> str:

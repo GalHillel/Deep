@@ -1,7 +1,6 @@
 import os
 import subprocess
 import sys
-import pytest
 from pathlib import Path
 
 def run_deep(*args, cwd=None):

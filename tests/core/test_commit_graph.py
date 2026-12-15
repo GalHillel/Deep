@@ -1,13 +1,12 @@
 import unittest
-import os
 import shutil
 import tempfile
 import time
 from pathlib import Path
-from deep.core.repository import init_repo, DEEP_DIR
+from deep.core.repository import init_repo
 from deep.storage.objects import Commit, Tree, TreeEntry, Blob, write_object
 from deep.core.graph import get_history_graph
-from deep.storage.commit_graph import build_history_graph, DeepHistoryGraph
+from deep.storage.commit_graph import build_history_graph
 
 class TestDeepHistoryGraph(unittest.TestCase):
     def setUp(self):

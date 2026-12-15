@@ -1,8 +1,5 @@
-import pytest
-import os
 import time
 import multiprocessing
-from pathlib import Path
 from deep.storage.index import (
     DeepIndex, DeepIndexEntry, read_index, write_index, 
     _get_journal_path

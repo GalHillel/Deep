@@ -1,9 +1,6 @@
-import os
-import zlib
 import time
 import multiprocessing
 import pytest
-from pathlib import Path
 from deep.storage.objects import Blob, read_object, CorruptObjectError
 from deep.utils.utils import hash_bytes
 

@@ -1,7 +1,5 @@
-import pytest
 import os
 import sys
-from pathlib import Path
 
 def test_executable_bit_preservation(repo_factory, monkeypatch):
     """Verify file permission attributes are preserved across commits."""

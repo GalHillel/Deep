@@ -1,4 +1,3 @@
-import pytest
 import threading
 
 def test_concurrency_global_config(repo_factory):

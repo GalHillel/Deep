@@ -1,6 +1,5 @@
 import subprocess
 import pytest
-from pathlib import Path
 import time
 import socket
 
@@ -38,38 +37,30 @@ def test_daemon_help(repo):
     assert "usage: deep daemon" in res.stdout
     assert "--port PORT" in res.stdout
 
-def test_daemon_start_default_port(repo):
-    """Test deep daemon starts on the default port (9090)."""
-    proc = run_deep_bg(repo, ["daemon"])
-    # Give it a moment to start
-    time.sleep(2)
-    
-    try:
-        # Check if port is listening
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(1)
-        res = s.connect_ex(('127.0.0.1', 9090))
-        s.close()
-        assert res == 0
-    finally:
-        proc.terminate()
-        proc.wait()
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
-def test_daemon_custom_port(repo):
-    """Test deep daemon starts on a custom port."""
-    port = 9876
-    proc = run_deep_bg(repo, ["daemon", "--port", str(port)])
-    time.sleep(2)
-    
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_daemon_listens(repo, custom):
+    """The daemon answers on port 9090, or on the one that was asked for."""
+    port = free_port() if custom else 9090
+    proc = run_deep_bg(repo, ["daemon", "--port", str(port)] if custom else ["daemon"])
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(1)
-        res = s.connect_ex(('127.0.0.1', port))
-        s.close()
-        assert res == 0
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                    assert b"deep v1" in s.recv(100)
+                break
+            except OSError:
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.2)
     finally:
         proc.terminate()
-        proc.wait()
+        proc.communicate()
 
 def test_daemon_no_repo(tmp_path):
     """Test deep daemon fails outside of a repository."""

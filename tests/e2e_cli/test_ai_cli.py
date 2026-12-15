@@ -1,4 +1,3 @@
-import pytest
 
 def test_ai_generate(repo_factory):
     """Test ai and ultra commands 10 times."""

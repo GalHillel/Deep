@@ -1,23 +1,9 @@
 import subprocess
 import pytest
-import tempfile
-import shutil
-import json
 import os
 import time
 import socket
-import signal
 from pathlib import Path
-
-# Structured log file for the entire test run
-LOG_FILE = Path("tests/e2e_cli/test_run.json")
-
-@pytest.hookimpl(tryfirst=True, hookwrapper=True)
-def pytest_runtest_makereport(item, call):
-    # Execute all other hooks to obtain the report object
-    outcome = yield
-    rep = outcome.get_result()
-    setattr(item, "rep_" + rep.when, rep)
 
 def get_free_port():
     """Retrieve a free port on localhost."""
@@ -59,44 +45,12 @@ def isolated_env(tmp_path):
     return env
 
 def run_deep(args, cwd=None, input=None, env=None):
-    """Run `deep` CLI command with telemetry and isolation."""
+    """Run one `deep` command."""
     # We allow env to be None if it's already set up by a fixture
     # but for true isolation, it's better to pass it.
     cmd = ["deep"] + args
-    start_time = time.perf_counter()
-    
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=cwd,
-            input=input,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=300
-        )
-        duration = time.perf_counter() - start_time
-        
-        log_entry = {
-            "cmd": " ".join(cmd),
-            "exit_code": result.returncode,
-            "duration": duration
-        }
-        _append_to_log(log_entry)
-        return result
-    except subprocess.TimeoutExpired:
-        _append_to_log({"cmd": " ".join(cmd), "error": "timeout"})
-        raise
+    return subprocess.run(cmd, cwd=cwd, input=input, env=env, capture_output=True, text=True, timeout=300)
 
-
-
-def _append_to_log(entry):
-    """Wait-free atomic-like append to the shared log file."""
-    try:
-        with open(LOG_FILE, "a") as f:
-            f.write(json.dumps(entry) + "\n")
-    except:
-        pass
 
 @pytest.fixture
 def repo_factory(tmp_path, request, isolated_env):
@@ -134,18 +88,6 @@ def repo_factory(tmp_path, request, isolated_env):
             p.wait(timeout=5)
         except:
             p.kill()
-
-    # Preservation logic
-    try:
-        rep_call = getattr(request.node, "rep_call", None)
-        if rep_call and rep_call.failed:
-            debug_dir = Path("tests/e2e_cli/failures") / request.node.name.replace("/", "_").replace("[", "_").replace("]", "_")
-            debug_dir.mkdir(parents=True, exist_ok=True)
-            for repo in created_repos:
-                dest = debug_dir / repo.name
-                shutil.copytree(repo, dest, dirs_exist_ok=True)
-    except:
-        pass
 
 class ns:
     def __init__(self, **kwargs):

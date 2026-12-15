@@ -1,6 +1,4 @@
-import subprocess
 import pytest
-import sys
 
 from deep.cli.main import main
 

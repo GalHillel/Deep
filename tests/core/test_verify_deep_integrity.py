@@ -1,10 +1,7 @@
-import os
-import sys
 from pathlib import Path
 import pytest
 
-from deep.storage.objects import read_object, Tree, Commit, Blob
-from deep.core.refs import resolve_head, get_branch
+from deep.storage.objects import read_object
 
 def test_project_integrity():
     # This test runs on the actual project source

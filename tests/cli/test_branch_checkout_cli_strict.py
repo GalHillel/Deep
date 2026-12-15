@@ -3,7 +3,6 @@ import subprocess
 import sys
 import time
 import multiprocessing
-import pytest
 from pathlib import Path
 
 def run_deep(*args, cwd=None):

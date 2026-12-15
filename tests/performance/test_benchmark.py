@@ -1,45 +1,18 @@
-"""
-tests.test_benchmark
-~~~~~~~~~~~~~~~~~~~~
-Tests for the performance benchmarking command.
-"""
-
-from __future__ import annotations
-
-from pathlib import Path
-
-import pytest
+"""The benchmark command measures real commands in a repository of its own."""
+import json
 
 from deep.cli.main import main
 
 
-def test_benchmark_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    # Ensure benchmark runs even without a repo initialized (it creates its own temp repo)
-    monkeypatch.chdir(tmp_path)
-    
-    # Run benchmark command
-    main(["benchmark"])
-    
-    out = capsys.readouterr().out
-    assert "MASSIVE SCALE PERFORMANCE REPORT" in out
-    assert "Graphics Index Engine" in out
-    assert "Object Commits" in out
-    assert "Benchmark complete" in out
-
-
-def test_benchmark_no_side_effects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    # Initialize a repo in current dir
+def test_benchmark_report(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     main(["init"])
-    
-    # Track initial object count
-    from deep.core.repository import DEEP_DIR
-    objects_dir = tmp_path / DEEP_DIR / "objects"
-    initial_objects = list(objects_dir.glob("??/*"))
-    
-    # Run benchmark
-    main(["benchmark"])
-    
-    # Verify no new objects were added to THIS repo
-    final_objects = list(objects_dir.glob("??/*"))
-    assert len(initial_objects) == len(final_objects)
+    before = sorted((tmp_path / ".deep").rglob("*"))
+    main(["benchmark", "--files", "20", "--commits", "2", "--report"])
+    assert "Deep" in capsys.readouterr().out
+    reports = list(tmp_path.glob("*.json"))
+    assert len(reports) == 1
+    data = json.loads(reports[0].read_text(encoding="utf-8"))
+    assert data
+    after = sorted((tmp_path / ".deep").rglob("*"))
+    assert [p for p in after if p not in before and "objects" in p.parts] == []

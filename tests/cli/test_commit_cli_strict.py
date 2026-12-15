@@ -1,12 +1,7 @@
 import subprocess
-import os
-import time
 import pytest
-import multiprocessing
-import sys
 import concurrent.futures
 from pathlib import Path
-from deep.storage.index import read_index
 from deep.core.repository import DEEP_DIR
 
 def get_head_sha(repo_dir: Path) -> str:
@@ -118,7 +113,7 @@ def test_cli_commit_concurrent(tmp_repo_with_init):
     # Verify we have all 4 items in the final state
     # Due to concurrency, some workers might have committed others' changes.
     # The key is that ALL 4 worker files must be in the final tree.
-    from deep.storage.objects import read_object, Commit
+    from deep.storage.objects import read_object
     head_sha = (dg_dir / "HEAD").read_text().strip()
     if head_sha.startswith("ref:"):
         ref_path = dg_dir / head_sha.split(" ")[1]

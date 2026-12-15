@@ -1,13 +1,7 @@
-import os
-import time
-import json
 import threading
-import uuid
 import pytest
-from pathlib import Path
-from deep.storage.txlog import TransactionLog, TxRecord
-from deep.core.locks import BaseLock, RepositoryLock
-from deep.utils.utils import AtomicWriter
+from deep.storage.txlog import TransactionLog
+from deep.core.locks import BaseLock
 
 def test_tx_id_uniqueness(tmp_path):
     txlog = TransactionLog(tmp_path)

@@ -1,13 +1,9 @@
 import pytest
 import struct
 import hashlib
-import os
-import shutil
-import time
-from pathlib import Path
 from deep.storage.index import (
     DeepIndex, DeepIndexEntry, read_index, write_index, 
-    INDEX_MAGIC_V2, INDEX_VERSION_V2, CorruptIndexError
+    INDEX_MAGIC_V2, CorruptIndexError
 )
 from deep.core.repository import DEEP_DIR
 

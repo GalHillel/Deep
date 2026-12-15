@@ -1,8 +1,4 @@
-import os
-import signal
 import time
-import subprocess
-import pytest
 
 def test_crash_during_repack(repo_factory):
     """Simulate a crash during an expensive operation under isolation."""

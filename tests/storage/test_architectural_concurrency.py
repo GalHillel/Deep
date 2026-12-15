@@ -9,13 +9,12 @@ import os
 import time
 import multiprocessing
 from pathlib import Path
-import pytest
 
 from deep.commands.init_cmd import run as init_run
 from deep.commands.add_cmd import run as add_run
 from deep.commands.commit_cmd import run as commit_run
 from deep.core.repository import DEEP_DIR
-from deep.storage.objects import read_object, Commit
+from deep.storage.objects import Commit
 
 class Args:
     def __init__(self, message: str, sign: bool = False):

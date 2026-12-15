@@ -6,7 +6,6 @@ Tests for the .deepignore engine.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
@@ -66,8 +65,10 @@ def test_add_explicit_ignored_file(repo: Path, capsys: pytest.CaptureFixture[str
     (repo / "debug.log").write_text("log")
     (repo / ".deepignore").write_text("*.log\n")
     
-    # Add specifically
-    main(["add", "debug.log"])
+    # An ignored file needs --force
+    with pytest.raises(SystemExit):
+        main(["add", "debug.log"])
+    main(["add", "--force", "debug.log"])
     
     capsys.readouterr()
     main(["status"])

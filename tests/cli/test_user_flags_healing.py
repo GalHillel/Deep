@@ -1,11 +1,7 @@
 import pytest
-import os
 import json
-from pathlib import Path
-from unittest.mock import MagicMock, patch
 from deep.cli.main import main
 from deep.core.errors import DeepCLIException
-from deep.utils.ux import Color
 
 @pytest.fixture
 def mock_repo(tmp_path):
@@ -32,7 +28,7 @@ def test_user_help(capsys):
     assert cm.value.code == 0
     
     out, _ = capsys.readouterr()
-    assert "Manage user profiles, settings, and accounts" in out
+    assert "usage: deep user" in out
     assert "{add,create,remove,list,info,show}" in out
     assert "⚓️ deep user create bob" in out
 

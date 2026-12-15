@@ -14,8 +14,7 @@ from pathlib import Path
 import pytest
 
 from deep.storage.objects import (
-    Blob, Commit, Tree, TreeEntry, Tag,
-    read_object, hash_bytes, _serialize, _object_path,
+    Blob, Commit, Tree, TreeEntry, read_object, _object_path,
 )
 from deep.storage.pack import create_pack, unpack
 from deep.core.repository import DEEP_DIR
@@ -125,13 +124,15 @@ class TestContentAddressability:
         b1 = Blob(data=b"duplicate")
         sha1 = b1.write(objects_dir)
         path = _object_path(objects_dir, sha1)
-        mtime_before = path.stat().st_mtime
+        os.utime(path, (1000, 1000))
+        file_before = path.stat().st_ino
 
         b2 = Blob(data=b"duplicate")
         sha2 = b2.write(objects_dir)
         assert sha1 == sha2
-        # File should not be rewritten
-        assert path.stat().st_mtime == mtime_before
+        # The file is kept, but counts as new, so that gc does not take it for a leftover.
+        assert path.stat().st_ino == file_before
+        assert path.stat().st_mtime > 1000
 
     def test_different_content_different_sha(self, repo):
         objects_dir = repo / DEEP_DIR / "objects"

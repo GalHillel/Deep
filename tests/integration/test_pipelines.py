@@ -4,7 +4,7 @@ import subprocess, sys, os, json
 import pytest
 
 from deep.core.repository import DEEP_DIR
-from deep.core.pipeline import PipelineRunner, PipelineRun, PipelineJob
+from deep.core.pipeline import PipelineRunner
 
 
 @pytest.fixture
@@ -59,10 +59,8 @@ def test_pipeline_execution(pipeline_repo):
 def test_pipeline_cli_list(pipeline_repo):
     repo, env = pipeline_repo
     # Trigger a run via CLI
-    subprocess.run(
-        [sys.executable, "-m", "deep.cli.main", "pipeline", "run"],
-        cwd=repo, env=env, check=True
-    )
+    run = subprocess.run([sys.executable, "-m", "deep.cli.main", "pipeline", "run"], cwd=repo, env=env)
+    assert run.returncode == 1  # one of the jobs fails
     
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "pipeline", "list"],
@@ -74,10 +72,8 @@ def test_pipeline_cli_list(pipeline_repo):
 def test_pipeline_cli_status(pipeline_repo):
     repo, env = pipeline_repo
     # Trigger a run
-    subprocess.run(
-        [sys.executable, "-m", "deep.cli.main", "pipeline", "run"],
-        cwd=repo, env=env, check=True
-    )
+    run = subprocess.run([sys.executable, "-m", "deep.cli.main", "pipeline", "run"], cwd=repo, env=env)
+    assert run.returncode == 1  # one of the jobs fails
     
     # Get run ID from list
     list_res = subprocess.run(

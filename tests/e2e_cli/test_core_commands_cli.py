@@ -1,7 +1,6 @@
 from pathlib import Path
 import tempfile
 import shutil
-import pytest
 
 def test_init_variants(repo_factory):
     """Test init with --bare and other options."""
@@ -101,7 +100,10 @@ def test_rm_mv_reset(repo_factory):
     assert not (path / "a.txt").exists()
     assert (path / "b.txt").exists()
     
-    # RM
+    # RM: refused while the rename is only staged
+    repo_factory.run(["rm", "b.txt"], cwd=path)
+    assert (path / "b.txt").exists()
+    repo_factory.run(["commit", "-m", "rename"], cwd=path)
     repo_factory.run(["rm", "b.txt"], cwd=path)
     assert not (path / "b.txt").exists()
     

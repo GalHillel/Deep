@@ -1,5 +1,4 @@
 import pytest
-import time
 import urllib.request
 import urllib.error
 from .conftest import get_free_port, poll_until

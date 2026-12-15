@@ -1,8 +1,6 @@
 import os
-import shutil
 import sys
 import tempfile
-import time
 import pytest
 import subprocess
 from pathlib import Path
@@ -10,9 +8,8 @@ from pathlib import Path
 # Add src to sys.path to import deep modules
 sys.path.append(os.path.abspath("src"))
 
-from deep.core.repository import init_repo, find_repo, DEEP_DIR
-from deep.storage.index import read_index
-from deep.core.refs import resolve_head, get_branch, get_current_branch, update_branch, update_head
+from deep.core.repository import DEEP_DIR
+from deep.core.refs import resolve_head, get_branch, get_current_branch
 from deep.core.status import compute_status
 
 def log(msg):

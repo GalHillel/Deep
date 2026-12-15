@@ -33,23 +33,23 @@ class TestHooks(unittest.TestCase):
             run_hook(self.dg_dir, "pre-commit")
         self.assertIn("FAIL", str(cm.exception))
 
-    def test_bat_hook_success(self):
-        if os.name != 'nt':
-            self.skipTest("Windows only test")
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_bat_hook(self):
         hook_file = self.hooks_dir / "post-merge.bat"
         hook_file.write_text("@echo off\nexit /b 0")
-        with self.assertRaises(HookError) as cm:
-            run_hook(self.dg_dir, "post-merge")
-        self.assertIn("FORBIDDEN: External process", str(cm.exception))
-
-    def test_bat_hook_failure(self):
-        if os.name != 'nt':
-            self.skipTest("Windows only test")
-        hook_file = self.hooks_dir / "post-merge.bat"
+        self.assertTrue(run_hook(self.dg_dir, "post-merge"))
         hook_file.write_text("@echo off\necho ERRRR\nexit /b 1")
         with self.assertRaises(HookError) as cm:
             run_hook(self.dg_dir, "post-merge")
-        self.assertIn("FORBIDDEN: External process", str(cm.exception))
+        self.assertIn("ERRRR", str(cm.exception))
+
+    def test_shell_hook(self):
+        (self.hooks_dir / "pre-push").write_bytes("#!/bin/sh\necho from-sh\nexit 1\n".encode("utf-8"))
+        (self.hooks_dir / "pre-push").chmod(0o755)
+        with self.assertRaises(HookError) as cm:
+            run_hook(self.dg_dir, "pre-push")
+        self.assertIn("from-sh", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

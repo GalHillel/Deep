@@ -7,7 +7,6 @@ import pytest
 import tempfile
 from contextlib import contextmanager
 
-from deep.cli.main import main
 
 def run_deep(args, cwd=None, input=None):
     cmd = [sys.executable, "-m", "deep.cli.main"] + args

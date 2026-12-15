@@ -11,7 +11,6 @@ import threading
 from pathlib import Path
 import os
 
-from deep.cli.main import main
 from deep.core.repository import DEEP_DIR
 from deep.storage.index import read_index
 

@@ -1,9 +1,7 @@
 import os
-import shutil
 import time
 import subprocess
 from pathlib import Path
-import pytest
 
 def run_deep(*args, cwd=None):
     """Run a deep command and return the result."""

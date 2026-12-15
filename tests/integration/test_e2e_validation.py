@@ -6,7 +6,6 @@ Final end-to-end stress test across all components.
 
 import os
 from pathlib import Path
-import pytest
 from deep.cli.main import main
 from deep.core.repository import DEEP_DIR
 

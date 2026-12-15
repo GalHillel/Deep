@@ -1,13 +1,9 @@
-import os
 import subprocess
 import shutil
-import time
 import sys
 from pathlib import Path
-import pytest
 import tempfile
 
-from deep.cli.main import main as deep_main
 from deep.core.repository import DEEP_DIR
 
 def run_cmd(cmd, cwd=None, input=None):

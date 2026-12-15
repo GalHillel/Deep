@@ -9,8 +9,6 @@ import hashlib
 import os
 import struct
 import sys
-import tempfile
-import shutil
 from pathlib import Path
 
 import pytest
@@ -259,7 +257,7 @@ class TestRuntimeGuard:
     """PROOF: Runtime guard blocks forbidden subprocess calls."""
 
     def test_guard_blocks_forbidden_subprocess(self):
-        from deep.core.runtime_guard import activate, deactivate, _contains_forbidden
+        from deep.core.runtime_guard import activate, _contains_forbidden
 
         # Test pattern matching
         assert _contains_forbidden(["git", "status"]) is True
@@ -297,7 +295,7 @@ class TestFullWorkflowStateConsistency:
         repo_root, dg_dir = _setup_repo(tmp_path)
         objects_dir = dg_dir / "objects"
 
-        from deep.storage.objects import Blob, write_object, read_object
+        from deep.storage.objects import read_object
         from deep.storage.index import DeepIndex, DeepIndexEntry, write_index, read_index
         from deep.core.refs import resolve_head
         from deep.core.status import compute_status

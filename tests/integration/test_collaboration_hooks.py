@@ -1,11 +1,9 @@
 import pytest
-import os
-from pathlib import Path
 from deep.core.repository import init_repo
 from deep.core.issue import IssueManager
 from deep.core.pr import PRManager
-from deep.core.refs import update_branch
-from deep.storage.objects import Commit
+from deep.core.refs import get_branch, update_branch
+from deep.storage.objects import Blob, Commit, Tree, TreeEntry, read_object
 
 def ns(**kwargs):
     import argparse
@@ -36,12 +34,13 @@ def test_pr_issue_two_way_binding_and_autoclose(repo):
     # 2. Setup repo for PR (need commits and branches)
     objs_dir = dg_dir / "objects"
     # Initial commit on main
-    c1 = Commit(tree_sha="tree1", parent_shas=[], author="gal", message="initial", timestamp=100)
+    c1 = Commit(tree_sha=Tree().write(objs_dir), parent_shas=[], author="gal <gal@example.com>", message="initial", timestamp=100)
     sha1 = c1.write(objs_dir)
     update_branch(dg_dir, "main", sha1)
     
     # Commit on feature branch
-    c2 = Commit(tree_sha="tree2", parent_shas=[sha1], author="gal", message="fix", timestamp=200)
+    fixed_tree = Tree(entries=[TreeEntry("100644", "fix.txt", Blob(data=b"fixed").write(objs_dir))]).write(objs_dir)
+    c2 = Commit(tree_sha=fixed_tree, parent_shas=[sha1], author="gal <gal@example.com>", message="fix", timestamp=200)
     sha2 = c2.write(objs_dir)
     update_branch(dg_dir, "feature", sha2)
     
@@ -63,14 +62,10 @@ def test_pr_issue_two_way_binding_and_autoclose(repo):
     assert any(e["action"] == "PR_LINKED" for e in updated_issue.events)
     
     # 5. Merge the PR
-    # Mock recursive_merge to avoid actual tree diffing complexity in this test
-    # We just want to test the hooks
-    import deep.core.pr as pr_module
-    from unittest.mock import patch
-    
-    with patch("deep.core.merge.recursive_merge") as mock_merge:
-        mock_merge.return_value = ("merged_tree", []) # tree_sha, conflicts
-        pm.merge_pr(pr.id)
+    pm.merge_pr(pr.id)
+    merged = get_branch(dg_dir, "main")
+    assert read_object(objs_dir, merged).parent_shas == [sha1, sha2]
+    assert (repo / "fix.txt").read_text() == "fixed"
     
     # 6. Assert Issue state after PR merge (Auto-close)
     final_issue = im.get_issue(issue.id)

@@ -4,19 +4,17 @@ tests.test_cli
 End-to-end integration tests for the Deep Deep CLI.
 
 Each test creates a fresh temporary repo and exercises the CLI by calling
-:func:`deep.main.main` directly with argv lists.
+:func:`deep.cli.main.main` directly with argv lists.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
 
 from deep.cli.main import main
 from deep.core.repository import DEEP_DIR
-from deep.core.errors import DeepCLIException
 
 
 @pytest.fixture()

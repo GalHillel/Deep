@@ -120,7 +120,7 @@ def test_streaming_unpack_sanity(repo_with_subprocess_daemon):
         s.recv(4096) # handshake
         
         # 1. Send push
-        s.sendall(encode_pkt(f"push refs/heads/main {'0'*40} {new_sha}".encode("ascii")))
+        s.sendall(encode_pkt(f"push refs/tags/greeting {'0'*40} {new_sha}".encode("ascii")))
         
         # 2. Send packfile header
         s.sendall(encode_pkt(f"packfile {len(body)}".encode("ascii")))
@@ -141,6 +141,5 @@ def test_streaming_unpack_sanity(repo_with_subprocess_daemon):
             
         assert b"ok push successful" in resp
     
-    # Verify object exists
-    dg_dir = tmp_path / DEEP_DIR
-    assert (dg_dir / "objects" / new_sha[:2] / new_sha[2:]).exists()
+    from deep.storage import odb
+    assert odb.has_object(tmp_path / DEEP_DIR / "objects", new_sha)

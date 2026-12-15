@@ -1,12 +1,9 @@
 import multiprocessing
-import os
 import time
 import pytest
-from pathlib import Path
 from deep.storage.transaction import TransactionManager
 from deep.storage.index import read_index, add_to_index
-from deep.storage.objects import read_object_safe
-from deep.core.errors import LockError, TransactionError
+from deep.core.errors import LockError
 
 def crash_worker(dg_dir, stop_event):
     """Worker that starts a transaction and is killed mid-commit."""

@@ -4,12 +4,10 @@ tests.test_crash_safety
 Verify that Deep can recover from crashes using the Transaction Log (WAL).
 """
 
-import json
 import time
 from pathlib import Path
 
-import pytest
-from deep.storage.txlog import TransactionLog, TxRecord
+from deep.storage.txlog import TransactionLog
 from deep.core.repository import DEEP_DIR
 from deep.core.refs import update_branch, get_branch
 from deep.cli.main import main
@@ -57,7 +55,7 @@ def test_recovery_on_interrupted_commit(tmp_path: Path, monkeypatch, capsys):
         
     # Check stderr for "Running crash recovery..."
     captured = capsys.readouterr()
-    assert "Running crash recovery..." in captured.err
+    assert "recovered 1 interrupted operation" in captured.err
     
     # Verify that the branch is still pointing to initial_sha (rolled back from the 'deadbeef' attempt)
     assert get_branch(dg_dir, "main") == initial_sha

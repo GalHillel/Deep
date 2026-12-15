@@ -1,7 +1,4 @@
-import sys
-import os
 from io import StringIO
-from pathlib import Path
 from unittest.mock import patch
 import pytest
 from deep.cli.main import main

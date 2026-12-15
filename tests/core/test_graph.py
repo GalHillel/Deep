@@ -5,11 +5,8 @@ Verification for the high-fidelity graph visualization.
 """
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
-import pytest
-from deep.core.repository import init_repo,DEEP_DIR
 
 import sys
 

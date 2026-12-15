@@ -1,8 +1,6 @@
 import os
 import json
 import time
-import pytest
-from pathlib import Path
 from deep.core.locks import BaseLock, STALE_LOCK_THRESHOLD_SECONDS
 
 def _dummy():

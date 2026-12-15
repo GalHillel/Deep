@@ -1,6 +1,5 @@
 import unittest
 import argparse
-import sys
 from pathlib import Path
 from deep.cli.main import build_parser
 

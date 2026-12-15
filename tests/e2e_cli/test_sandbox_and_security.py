@@ -1,5 +1,3 @@
-import pytest
-import os
 
 def test_sandbox_isolation(repo_factory):
     """Verify sandbox command restricted behavior."""

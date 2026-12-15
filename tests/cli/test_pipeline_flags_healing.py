@@ -1,21 +1,18 @@
 import pytest
-import os
 import json
-from pathlib import Path
 from deep.cli.main import main
 from deep.core.repository import init_repo
 from deep.core.errors import DeepCLIException
 
 def test_pipeline_help(capsys):
-    """Test 'deep pipeline -h' includes multi-platform token setup."""
+    """Test 'deep pipeline -h' explains where jobs come from and what needs a token."""
     with pytest.raises(SystemExit) as cm:
         main(["pipeline", "-h"])
     assert cm.value.code == 0
     
     out, _ = capsys.readouterr()
-    assert "SETUP TOKEN:" in out
-    assert "export GH_TOKEN" in out
-    assert "$env:GH_TOKEN" in out
+    assert ".deepci.yml" in out
+    assert "GH_TOKEN" in out
 
 def test_pipeline_trigger_no_config(tmp_path, monkeypatch, capsys):
     """Test triggering a pipeline when no config is present."""
@@ -85,7 +82,7 @@ def test_pipeline_trigger_specific_commit(tmp_path, monkeypatch, capsys):
     
     main(["pipeline", "trigger", "--commit", sha])
     out, _ = capsys.readouterr()
-    assert f"Triggering pipeline run locally" in out
+    assert "Triggering pipeline run locally" in out
     assert "SUCCESS" in out
 
 def test_pipeline_sync_fail_no_remote(tmp_path, monkeypatch, capsys):

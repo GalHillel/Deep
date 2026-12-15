@@ -5,7 +5,6 @@ End-to-End Simulation of Deep usage in a standard workflow:
 Init -> Edit -> Add -> Commit -> Branch -> Checkout -> Edit -> Add -> Commit -> Checkout Main -> Merge
 """
 
-import sys
 from pathlib import Path
 
 import pytest
@@ -36,7 +35,6 @@ def run_cli():
 
 def test_full_local_workflow(tmp_path: Path, monkeypatch, run_cli):
     """Test a full standard developer workflow."""
-    import os
     monkeypatch.chdir(tmp_path)
     
     # 1. INIT

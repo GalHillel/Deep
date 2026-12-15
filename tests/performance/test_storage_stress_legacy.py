@@ -1,13 +1,9 @@
 import os
 import shutil
-import time
-import random
 from pathlib import Path
-import pytest
 
 from deep.core.repository import DEEP_DIR
 from deep.storage.objects import write_object, Blob
-from deep.core.refs import update_branch as update_ref, resolve_head
 
 def test_storage_stress():
     with tempfile_dir() as tmpdir:

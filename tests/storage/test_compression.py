@@ -11,8 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from deep.storage.objects import Blob, Commit, Tag, Tree, TreeEntry, read_object, hash_bytes, _object_path
-from deep.utils.utils import AtomicWriter
+from deep.storage.objects import Blob, Tree, TreeEntry, read_object, hash_bytes, _object_path
 
 
 @pytest.fixture()

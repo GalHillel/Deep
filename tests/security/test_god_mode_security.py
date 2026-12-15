@@ -14,12 +14,10 @@ Covers:
 - CLI integration
 """
 
-import copy
 import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -203,7 +201,7 @@ def test_audit_export_report(god_repo):
 
     report = audit.export_report()
     assert "DEEP AUDIT REPORT" in report
-    assert "✅ VALID" in report
+    assert "✅ valid" in report
     assert "alice" in report
     assert "bob" in report
 
@@ -276,8 +274,8 @@ def test_wal_recovery_verifies_signature(god_repo):
 
 # ── Sandbox Execution ────────────────────────────────────────────────
 
-def test_sandbox_restricts_writes(god_repo):
-    """Sandbox runs scripts in an isolated environment."""
+def test_sandbox_runs_script(god_repo):
+    """The sandbox runs a script and returns its output."""
     _, dg_dir, _ = god_repo
     from deep.core.security import SandboxRunner
 
@@ -286,7 +284,7 @@ def test_sandbox_restricts_writes(god_repo):
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text('print("hello from sandbox")\n', encoding="utf-8")
 
-    runner = SandboxRunner(dg_dir, allowed_write_paths=[dg_dir / "tmp"])
+    runner = SandboxRunner(dg_dir)
     result = runner.run(script)
 
     assert result.exit_code == 0

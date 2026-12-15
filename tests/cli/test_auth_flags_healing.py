@@ -1,11 +1,8 @@
 import pytest
-import os
 import json
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from deep.cli.main import main
 from deep.core.errors import DeepCLIException
-from deep.utils.ux import Color
 
 @pytest.fixture
 def mock_repo(tmp_path):
@@ -39,7 +36,7 @@ def test_auth_help(capsys):
     assert cm.value.code == 0
     
     out, _ = capsys.readouterr()
-    assert "Manage session tokens, credentials, and login status" in out
+    assert "Store the access token" in out
     assert "{login,logout,status,token}" in out
     assert "⚓️ deep auth login" in out
 
@@ -56,19 +53,17 @@ def test_auth_login_with_token(mock_repo, monkeypatch, capsys):
         from deep.core.config import Config
         config = Config()
         assert config.get("auth.token") == "valid-token-123"
-        assert config.get("user.name") == "alice"
+        assert config.get("user.name") is None  # a token does not change who you commit as
 
-def test_auth_login_invalid_token(mock_repo, monkeypatch, capsys):
-    """Test login with an invalid token."""
+def test_auth_login_token_of_another_server(mock_repo, monkeypatch, capsys):
+    """A token this repository does not know may belong to another server."""
     monkeypatch.chdir(mock_repo)
     
     with patch("pathlib.Path.home", return_value=mock_repo):
-        with pytest.raises(DeepCLIException) as cm:
-            main(["auth", "login", "invalid-token"])
-        assert cm.value.code == 1
-        
-        _, err = capsys.readouterr()
-        assert "error: Invalid authentication token." in err
+        main(["auth", "login", "invalid-token"])
+        assert "Token saved. The daemon checks it" in capsys.readouterr().out
+        with pytest.raises(DeepCLIException):
+            main(["auth", "login", "two words"])
 
 def test_auth_status(mock_repo, monkeypatch, capsys):
     """Test authentication status reporting."""
@@ -86,8 +81,8 @@ def test_auth_status(mock_repo, monkeypatch, capsys):
         
         main(["auth", "status"])
         out, _ = capsys.readouterr()
-        assert "⚓️ Deep Authentication Status" in out
-        assert "Logged in as: alice" in out
+        assert "alice" in out
+        assert "valid-token-123" not in out
         assert "alice@example.com" in out
 
 def test_auth_logout(mock_repo, monkeypatch, capsys):
@@ -137,3 +132,24 @@ def test_auth_login_interactive(mock_repo, monkeypatch, capsys):
                 main(["auth", "login"])
                 out, _ = capsys.readouterr()
                 assert "success: Logged in as alice." in out
+
+
+def test_token_is_for_one_host(mock_repo, monkeypatch, capsys):
+    """The stored token must not be sent to whatever daemon one connects to."""
+    from deep.network.client import get_remote_client
+    monkeypatch.chdir(mock_repo)
+    monkeypatch.delenv("DEEP_DAEMON_TOKEN", raising=False)
+
+    with patch("pathlib.Path.home", return_value=mock_repo):
+        main(["auth", "login", "valid-token-123"])
+        assert get_remote_client("deep://127.0.0.1:9090").auth_token == "valid-token-123"
+        assert get_remote_client("other.example.com:9090").auth_token is None
+
+        main(["auth", "login", "valid-token-123", "--host", "Code.example.com"])
+        assert get_remote_client("deep://code.example.com/app").auth_token == "valid-token-123"
+        assert get_remote_client("localhost:9090").auth_token is None
+
+        main(["remote", "add", "origin", "deep://team.example.com/app"])
+        capsys.readouterr()
+        main(["auth", "login", "valid-token-123"])
+        assert "sent to team.example.com only" in capsys.readouterr().out

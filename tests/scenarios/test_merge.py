@@ -10,11 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from deep.core.merge import find_lca, three_way_merge
-from deep.storage.objects import Blob, Commit, Tree, TreeEntry, read_object
-from deep.core.refs import resolve_head, get_branch
+from deep.core.merge import find_lca
+from deep.core.refs import resolve_head
 from deep.cli.main import main
-from deep.core.repository import init_repo, DEEP_DIR
+from deep.core.repository import DEEP_DIR
 from deep.core.errors import DeepCLIException
 
 

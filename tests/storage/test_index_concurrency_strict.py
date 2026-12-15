@@ -1,15 +1,13 @@
 import multiprocessing
-import os
 import time
 import random
 from pathlib import Path
 from deep.storage.index import (
-    read_index, add_to_index, DeepIndex
+    read_index, add_to_index
 )
 
 def slow_writer(dg_dir: Path, stop_event: multiprocessing.Event):
     """Slow writer that holds the lock."""
-    import time
     from deep.storage.index import add_to_index, IndexLock
     # 1. Add entry first (handles its own locking)
     add_to_index(dg_dir, "slow.txt", "a"*40, 1, 1)

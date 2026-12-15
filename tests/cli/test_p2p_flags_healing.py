@@ -1,7 +1,5 @@
 import subprocess
 import pytest
-from pathlib import Path
-import unittest.mock as mock
 
 def run_deep(repo_dir, args):
     """Run a deep command and return the result."""

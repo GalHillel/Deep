@@ -1,4 +1,3 @@
-import pytest
 
 def test_invalid_args_and_missing_files(repo_factory):
     path = repo_factory.create()
