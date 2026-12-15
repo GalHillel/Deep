@@ -26,8 +26,7 @@ deep version
 The address is that of the wheel in the
 [latest release](https://github.com/GalHillel/Deep/releases/latest), where
 `SHA256SUMS` lists its checksum. `uv tool install` with the same address does the
-same if you use [uv](https://docs.astral.sh/uv/). Once the package is listed on
-[PyPI](https://pypi.org/project/deep-vcs/), `pipx install deep-vcs` is enough.
+same if you use [uv](https://docs.astral.sh/uv/).
 
 ## With pip
 
