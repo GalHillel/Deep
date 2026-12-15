@@ -1,943 +1,490 @@
 """
 deep.web.services
-~~~~~~~~~~~~~~~~~~~~~
-Enterprise-grade Service layer for the Deep Studio dashboard (Final Overhaul).
+~~~~~~~~~~~~~~~~~
+
+What Deep Studio can do, independent of HTTP.
+
+Every public method of :class:`DashboardService` returns plain data or raises
+an exception; :mod:`deep.web.dashboard` turns both into JSON.
 """
 
 from __future__ import annotations
+
+import ast
+import contextlib
+import io
 import os
-import json
-import time
-import traceback
+import re
+import shutil
+import threading
+from argparse import Namespace
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Callable
-import argparse
-from deep.storage.cache import CacheManager
-from deep.core.snapshot import RepositorySnapshot
-from deep.ai import analyzer
-
-def api_lang_format(code, language):
-    try:
-        formatted_code = code
-        if language in ['python']:
-            try:
-                import autopep8
-                formatted_code = autopep8.fix_code(code, options={'aggressive': 1})
-            except ImportError:
-                import ast
-                formatted_code = ast.unparse(ast.parse(code))
-                
-        elif language == 'json':
-            import json
-            formatted_code = json.dumps(json.loads(code), indent=4)
-            
-        # Return cleanly so the frontend gets exactly what it needs
-        return {"status": "success", "formatted": formatted_code}
-    except Exception as e:
-        # Fallback to original code so we don't destroy user's work on error
-        return {"status": "error", "message": str(e), "formatted": code}
-
-def api_lang_analyze(code, language):
-    diagnostics = []
-    if language == 'python':
-        try:
-            import subprocess
-            import tempfile
-            # Use flake8 for real linting if available
-            with tempfile.NamedTemporaryFile(suffix='.py', mode='w', delete=False) as f:
-                f.write(code)
-                temp_name = f.name
-            
-            # Using absolute path for flake8 if it's in the environment. 
-            # Note: subprocess.run on windows might need shell=True or finding the full path if not in the PATH of the python process.
-            result = subprocess.run(['flake8', temp_name, '--format=%(row)d:%(col)d:%(code)s:%(text)s'], capture_output=True, text=True, timeout=2)
-            import os
-            try:
-                os.remove(temp_name)
-            except:
-                pass
-            
-            for line in result.stdout.splitlines():
-                parts = line.split(':', 3)
-                if len(parts) >= 4:
-                    diagnostics.append({
-                        "line": int(parts[0]),
-                        "column": int(parts[1]),
-                        "message": f"[{parts[2]}] {parts[3].strip()}",
-                        "severity": 8 if parts[2].startswith('E') or parts[2].startswith('F') else 4 # 8=Error, 4=Warning
-                    })
-        except Exception:
-            pass # Fallback to basic AST or ignore if flake8 missing
-            
-    return {"status": "success", "diagnostics": diagnostics}
-
-def api_lang_complete(payload):
-    try:
-        import jedi
-        code = payload.get('code', '')
-        line = payload.get('line', 1)
-        column = payload.get('column', 1) - 1 # Jedi uses 0-based columns
-        
-        script = jedi.Script(code)
-        completions = script.complete(line, column)
-        
-        results = []
-        for c in completions:
-            kind_map = {'class': 5, 'function': 2, 'instance': 4, 'module': 8, 'keyword': 13, 'statement': 12} # Monaco CompletionItemKind mapping
-            results.append({
-                "label": c.name,
-                "kind": kind_map.get(c.type, 9), # 9 = Property
-                "insertText": c.name,
-                "detail": c.type,
-                "documentation": c.docstring()
-            })
-        return {"status": "success", "completions": results}
-    except Exception as e:
-        return {"status": "error", "message": str(e), "completions": []}
-
-def api_lang_definition(payload):
-    try:
-        import jedi
-        code = payload.get('code', '')
-        line = payload.get('line', 1)
-        column = payload.get('column', 1) - 1
-        
-        script = jedi.Script(code)
-        definitions = script.goto(line, column)
-        
-        if definitions:
-            d = definitions[0]
-            return {
-                "status": "success", 
-                "definition": {
-                    "line": d.line,
-                    "column": d.column + 1
-                }
-            }
-        return {"status": "success", "definition": None}
-    except Exception:
-        return {"status": "error"}
-
-def ns(**kwargs):
-    import argparse
-    return argparse.Namespace(**kwargs)
+from typing import Any, Callable, Dict, List, Optional
 
 from deep.core.constants import DEEP_DIR
-from deep.core.status import compute_status
-from deep.core.refs import get_current_branch, resolve_head, resolve_revision, list_branches, get_branch, list_tags
-from deep.core.errors import DeepError, DeepCLIException
-from deep.core.pr import PRManager
+from deep.core.diff import FileChange, index_changes, tree_changes, working_tree_changes
+from deep.core.errors import DeepCLIException, DeepError
 from deep.core.issue import IssueManager
-from deep.core.diff import diff_working_tree, diff_trees
+from deep.core.pr import PRManager
+from deep.core.refs import get_branch, get_current_branch, list_branches, list_tags, resolve_head, resolve_revision
+from deep.core.status import compute_status
+from deep.storage.objects import Commit, read_object
 
-from deep.commands.add_cmd import run as run_add
-from deep.commands.commit_cmd import run as run_commit
-from deep.commands.branch_cmd import run as run_branch
-from deep.commands.checkout_cmd import run as run_checkout
-from deep.commands.merge_cmd import run as run_merge
+MAX_FILE = 2 * 1024 * 1024
+MAX_COMMITS = 200
+_SKIPPED = {".git", DEEP_DIR, "node_modules", "__pycache__", ".venv"}
+_BOM = b"\xef\xbb\xbf"
+
+# Commands print and use the current directory, which the threads share.
+_command_lock = threading.Lock()
+
+
+class StudioError(DeepError):
+    """A request that cannot be carried out; the message is for the user."""
+
+
+def _run(command: Callable[[Namespace], None], **args: Any) -> None:
+    """Run a Deep command and turn its error output into an exception."""
+    output, errors = io.StringIO(), io.StringIO()
+    with _command_lock, contextlib.redirect_stderr(errors), contextlib.redirect_stdout(output):
+        try:
+            command(Namespace(**args))
+        except DeepCLIException as exc:
+            if exc.code:
+                text = re.sub(r"\x1b\[[0-9;]*m", "", errors.getvalue() or output.getvalue()).strip()
+                raise StudioError(re.sub(r"^Deep: (error: )?", "", text) or "The command failed") from None
+
+
+def _done(**data: Any) -> Dict[str, Any]:
+    return {"success": True, "status": "success", **data}
 
 
 class DashboardService:
+    """Operations on one repository."""
+
     def __init__(self, dg_dir: Path, repo_root: Path):
         self.dg_dir = dg_dir
-        self.repo_root = repo_root
+        self.repo_root = repo_root.resolve()
+        self.objects_dir = dg_dir / "objects"
         self.pr_manager = PRManager(dg_dir)
         self.issue_manager = IssueManager(dg_dir)
 
-    def _safe(self, fn: Callable, *args, **kwargs) -> Dict[str, Any]:
-        """Wrap all operations in a safety net for the UI."""
-        try:
-            res = fn(*args, **kwargs)
-            return {"success": True, "data": res}
-        except (Exception, DeepCLIException) as e:
-            print(f"Deep Studio service error: {e}", file=__import__('sys').stderr)
-            msg = getattr(e, "message", str(e)) if not isinstance(e, DeepCLIException) else f"CLI Exit {e.code}"
-            return {"success": False, "error": msg}
+    # ── Files ────────────────────────────────────────────────────────
 
-    # --- File System ---
+    def _path(self, path: Any) -> Path:
+        """Absolute path of a repository file; never outside, never in ``.deep``."""
+        if not isinstance(path, str) or not path.strip("/\\ "):
+            raise StudioError("A path is required")
+        full = (self.repo_root / path.replace("\\", "/").lstrip("/")).resolve()
+        try:
+            parts = full.relative_to(self.repo_root).parts
+        except ValueError:
+            raise PermissionError("Path traversal denied") from None
+        if not parts or any(part.lower() in (".git", DEEP_DIR) for part in parts):
+            raise PermissionError("This path is not accessible")
+        return full
 
     def get_tree(self) -> Dict[str, Any]:
-        return self._safe(self._get_tree_pinnacle)
-
-    def _get_tree_pinnacle(self) -> Dict[str, Any]:
-        tree_dict = {}
-        exclude = {".git", "node_modules", DEEP_DIR}
-        
+        tree: Dict[str, Any] = {}
         for root, dirs, files in os.walk(self.repo_root):
-            dirs[:] = [d for d in dirs if d not in exclude]
-            rel_root = Path(root).relative_to(self.repo_root)
-            if str(rel_root) == '.':
-                current_level = tree_dict
-            else:
-                current_level = tree_dict
-                for part in rel_root.parts:
-                    if part not in current_level:
-                        current_level[part] = {"_type": "dir", "children": {}}
-                    current_level = current_level[part]["children"]
-            for d in dirs:
-                if d not in current_level:
-                    current_level[d] = {"_type": "dir", "children": {}}
-            for f in files:
-                current_level[f] = {"_type": "file", "path": (rel_root / f).as_posix()}
-        return {"tree": tree_dict}
-
-    def get_file_content(self, filepath: str) -> Dict[str, Any]:
-        """Wrap bulletproof fetching in _safe envelope."""
-        return self._safe(self._get_file_content_internal, filepath)
-
-    def _get_file_content_internal(self, filepath: str) -> Dict[str, Any]:
-        """Internal bulletproof logic."""
-        # Prevent path traversal and resolve safely
-        clean_path = filepath.lstrip('/').replace('\\', '/')
-        full_path = (self.repo_root / clean_path).resolve()
-        
-        # Security: Ensure path is within repo
-        if not str(full_path).startswith(str(self.repo_root)):
-            raise ValueError("Path traversal denied")
-
-        if not full_path.exists(): 
-            raise FileNotFoundError(f"File not found on disk: {filepath}")
-        
-        if full_path.is_dir():
-            raise IsADirectoryError("Cannot open a directory in the editor.")
-
-        if full_path.stat().st_size > 2 * 1024 * 1024:
-            return {"content": "File too large to display (>2MB).", "isBinary": True}
-
-        with open(full_path, 'rb') as f: 
-            raw = f.read()
-
-        # Check for Windows BOMs
-        is_utf16_le = raw.startswith(b'\xff\xfe')
-        is_utf16_be = raw.startswith(b'\xfe\xff')
-        is_utf8_bom = raw.startswith(b'\xef\xbb\xbf')
-
-        # Heuristic for binary (contains null bytes and is not UTF-16)
-        if b'\0' in raw[:1024] and not (is_utf16_le or is_utf16_be):
-            return {"content": "Binary file cannot be displayed.", "isBinary": True}
-
-        if is_utf16_le or is_utf16_be:
-            content = raw.decode('utf-16', errors='replace')
-        elif is_utf8_bom:
-            content = raw[3:].decode('utf-8', errors='replace')
-        else:
-            content = raw.decode('utf-8', errors='replace')
-
-        return {"content": content, "isBinary": False}
+            dirs[:] = sorted(d for d in dirs if d not in _SKIPPED)
+            rel = Path(root).relative_to(self.repo_root)
+            level = tree
+            for part in rel.parts:
+                level = level[part]["children"]
+            for name in dirs:
+                level[name] = {"_type": "dir", "children": {}}
+            for name in files:
+                level[name] = {"_type": "file", "path": (rel / name).as_posix()}
+        return {"tree": tree}
 
     def get_file(self, path: str) -> Dict[str, Any]:
-        """Legacy wrapper for get_file_content."""
-        return self.get_file_content(path)
+        full = self._path(path)
+        if full.is_dir():
+            raise StudioError("Cannot open a directory in the editor")
+        if not full.exists():
+            raise StudioError(f"File not found: {path}")
+        if full.stat().st_size > MAX_FILE:
+            return {"content": "File too large to display (over 2 MB).", "isBinary": True}
+        data = full.read_bytes()
+        try:
+            if b"\0" in data:
+                raise ValueError
+            return {"content": data.decode("utf-8-sig"), "isBinary": False}
+        except ValueError:
+            return {"content": "This file is not UTF-8 text.", "isBinary": True}
 
-    def save_file_only(self, path: str, content: str) -> Dict[str, Any]:
-        """Independent file saving without committing (VSCode parity)."""
-        return self._safe(self._save_file_internal, path.lstrip("/"), content)
-
-    def _save_file_internal(self, path: str, content: str) -> Dict[str, Any]:
-        if not path: raise ValueError("No file specified")
-        full_path = self.repo_root / path
-        full_path.parent.mkdir(parents=True, exist_ok=True)
-        # Normalize CRLF to LF to prevent double-spacing on Windows
-        normalized_content = content.replace('\r\n', '\n')
-        full_path.write_text(normalized_content, encoding='utf-8')
-        return {"path": path, "status": "success"}
+    def save_file(self, path: str, content: str) -> Dict[str, Any]:
+        """Write a text file, keeping its line endings and byte order mark."""
+        full = self._path(path)
+        if not isinstance(content, str):
+            raise StudioError("Content is required")
+        data = content.replace("\r\n", "\n").encode("utf-8")
+        if full.exists():
+            if self.get_file(path)["isBinary"]:
+                raise StudioError("Only UTF-8 text files up to 2 MB can be edited here")
+            old = full.read_bytes()
+            if old.count(b"\r\n") * 2 > old.count(b"\n"):
+                data = data.replace(b"\n", b"\r\n")
+            if old.startswith(_BOM):
+                data = _BOM + data
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_bytes(data)
+        return _done(path=path)
 
     def create_item(self, path: str, item_type: str) -> Dict[str, Any]:
-        """Context-aware item creation (file/folder)."""
-        return self._safe(self._create_item_internal, path, item_type)
-
-    def _create_item_internal(self, item_path: str, item_type: str) -> Dict[str, Any]:
-        if not item_path: raise ValueError("Path required")
-        
-        # Security: Normalize path and prevent traversal
-        clean_path = item_path.lstrip('/').replace('\\', '/')
-        full_path = (self.repo_root / clean_path).resolve()
-        
-        # Ensure path is within repo
-        if not str(full_path).startswith(str(self.repo_root)):
-            raise ValueError("Path traversal denied")
-
-        if full_path.exists():
-            raise FileExistsError(f"Item already exists: {item_path}")
-
-        if item_type == 'folder':
-            # create parents implicitly to support 'sub/sub2/' input
-            full_path.mkdir(parents=True, exist_ok=True) 
-        elif item_type == 'file':
-            # Create parent directories if needed
-            full_path.parent.mkdir(parents=True, exist_ok=True)
-            # Standard 'touch' behavior
-            full_path.touch() 
+        full = self._path(path)
+        if full.exists():
+            raise StudioError(f"'{path}' already exists")
+        if item_type == "folder":
+            full.mkdir(parents=True)
+        elif item_type == "file":
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.touch()
         else:
-            raise ValueError(f"Invalid item type: {item_type}")
-
-        return {"success": True, "path": item_path}
+            raise StudioError(f"Unknown item type: {item_type}")
+        return _done(path=path)
 
     def rename_item(self, path: str, new_name: str) -> Dict[str, Any]:
-        """Rename a file or folder in the repository."""
-        return self._safe(self._rename_item_internal, path, new_name)
-
-    def _rename_item_internal(self, item_path: str, new_name: str) -> Dict[str, Any]:
-        if not item_path or not new_name: raise ValueError("Path and new name required")
-        
-        # Normalize paths
-        old_path = (self.repo_root / item_path.lstrip('/').replace('\\', '/')).resolve()
-        
-        # Calculate new full path (keeping same parent)
-        new_path = old_path.parent / new_name
-        
-        # Security: Ensure paths are within repo
-        if not str(old_path).startswith(str(self.repo_root)) or not str(new_path).startswith(str(self.repo_root)):
-            raise ValueError("Path traversal denied")
-
-        if not old_path.exists(): raise FileNotFoundError(f"Source not found: {item_path}")
-        if new_path.exists(): raise FileExistsError(f"Destination already exists: {new_name}")
-
-        os.rename(str(old_path), str(new_path))
-        return {"success": True, "old_path": item_path, "new_path": str(new_path.relative_to(self.repo_root))}
+        old = self._path(path)
+        if not new_name or re.search(r'[\\/:*?"<>|]', new_name):
+            raise StudioError("The new name is not valid")
+        new = self._path((old.parent.relative_to(self.repo_root) / new_name).as_posix())
+        if not old.exists():
+            raise StudioError(f"File not found: {path}")
+        if new.exists() and not os.path.samefile(old, new):
+            raise StudioError(f"'{new_name}' already exists")
+        old.rename(new)
+        return _done(old_path=path, new_path=new.relative_to(self.repo_root).as_posix())
 
     def delete_item(self, path: str) -> Dict[str, Any]:
-        """Delete a file or folder permanently."""
-        return self._safe(self._delete_item_internal, path)
+        full = self._path(path)
+        if full.is_dir():
+            shutil.rmtree(full)
+        elif full.exists():
+            full.unlink()
+        return _done()
 
-    def _delete_item_internal(self, item_path: str) -> Dict[str, Any]:
-        if not item_path: raise ValueError("Path required")
-        
-        import shutil
-        full_path = (self.repo_root / item_path.lstrip('/').replace('\\', '/')).resolve()
-        
-        # Security: Ensure path is within repo
-        if not str(full_path).startswith(str(self.repo_root)):
-            raise ValueError("Path traversal denied")
+    # ── Status, staging and commits ──────────────────────────────────
 
-        if not full_path.exists(): return {"success": True} # Idempotent
-
-        if full_path.is_dir():
-            shutil.rmtree(str(full_path))
-        else:
-            os.remove(str(full_path))
-            
-        return {"success": True}
-
-    # --- Git Operations ---
-
-    def get_full_status(self) -> Dict[str, Any]:
-        return self._safe(self._get_status_internal)
-
-    def _get_status_internal(self) -> Dict[str, Any]:
+    def get_status(self) -> Dict[str, Any]:
         status = compute_status(self.repo_root)
-        current = get_current_branch(self.dg_dir) or "DETACHED"
-        staged_files = status.staged_new + status.staged_modified + status.staged_deleted
         return {
-            "branch": current,
+            "repo_path": self.repo_root.name,
+            "branch": get_current_branch(self.dg_dir) or "DETACHED",
             "modified": status.modified,
             "untracked": status.untracked,
             "deleted": status.deleted,
-            "staged": staged_files
+            "staged": sorted({*status.staged_new, *status.staged_modified, *status.staged_deleted}),
         }
 
-    # --- Git Operations ---
-    def get_graph(self) -> Dict[str, Any]:
-        return self._safe(self._get_graph_internal)
+    def stage(self, path: str) -> Dict[str, Any]:
+        from deep.commands.add_cmd import run
+        _run(run, files=[str(self._path(path))])
+        return _done()
 
-    def _get_graph_internal(self) -> Dict[str, Any]:
-        from deep.storage.objects import read_object, Commit
-        from deep.core.refs import list_branches, get_branch, list_tags, resolve_head, resolve_revision
-        objects_dir = self.dg_dir / "objects"
-        commits = []; refs = {}
-        for b in list_branches(self.dg_dir):
-            sha = get_branch(self.dg_dir, b)
-            if sha: refs[f"branch:{b}"] = sha
-        for t in list_tags(self.dg_dir):
-            sha = resolve_revision(self.dg_dir, t)
-            if sha: refs[f"tag:{t}"] = sha
-        head = resolve_head(self.dg_dir)
-        if head:
-            refs["HEAD"] = head
-            queue = [head]; visited = set()
-            while queue and len(commits) < 100:
-                sha = queue.pop(0)
-                if sha in visited: continue
-                visited.add(sha)
-                try:
-                    obj = read_object(objects_dir, sha)
-                    if isinstance(obj, Commit):
-                        commits.append({"sha": sha, "author": obj.author, "message": obj.message, "parents": obj.parent_shas, "timestamp": obj.timestamp})
-                        queue.extend(obj.parent_shas)
-                except: continue
-        return {"commits": commits, "refs": refs}
+    def unstage(self, path: str) -> Dict[str, Any]:
+        """Put the version of the last commit back into the index."""
+        from deep.core.worktree import commit_files, make_entry
+        from deep.storage.index import read_index_no_lock, write_index_no_lock
+        from deep.storage.transaction import TransactionManager
+        name = self._path(path).relative_to(self.repo_root).as_posix()
+        with TransactionManager(self.dg_dir):  # takes the locks
+            committed = commit_files(self.objects_dir, resolve_head(self.dg_dir)).get(name)
+            index = read_index_no_lock(self.dg_dir)
+            if committed is None:
+                index.entries.pop(name, None)
+            else:
+                index.entries[name] = make_entry(name, committed[1], committed[0])
+            write_index_no_lock(self.dg_dir, index)
+        return _done()
 
-    def get_graph_v2(self) -> Dict[str, Any]:
-        """High-performance V2 graph retrieval from cache."""
-        return self._safe(self._get_graph_v2_internal)
+    def unstage_all(self) -> Dict[str, Any]:
+        from deep.commands.reset_cmd import run
+        _run(run, commit="HEAD")
+        return _done()
 
-    def _get_graph_v2_internal(self) -> Dict[str, Any]:
-        cm = CacheManager(self.dg_dir)
-        graph = cm.get_commit_graph()
-        
-        # Get refs (Refs are always live)
-        old_res = self.get_graph()
-        data = old_res.get("data", {})
-        refs = data.get("refs", {})
-
-        if graph:
-            return {"commits": graph, "refs": refs, "v": 2, "source": "cache"}
-        
-        # If cache missing, use V1 but mark it as V2-attempted
-        return {**data, "v": 2, "source": "v1_fallback"}
-
-    def get_commit_details(self, sha: str) -> Dict[str, Any]:
-        """Fetch full commit metadata and list of changed files."""
-        return self._safe(self._get_commit_details_internal, sha)
-
-    def _get_commit_details_internal(self, sha: str) -> Dict[str, Any]:
-        from deep.storage.objects import read_object, Commit
-        from deep.core.diff import diff_trees
-        
-        objs_dir = self.dg_dir / "objects"
-        commit = read_object(objs_dir, sha)
-        if not isinstance(commit, Commit):
-            raise ValueError(f"Object {sha} is not a commit")
-        
-        # Compute files changed by diffing with first parent
-        files_changed = []
-        if commit.parent_shas:
-            parent_sha = commit.parent_shas[0]
-            diffs = diff_trees(self.dg_dir, parent_sha, sha)
-            for path, diff_text in diffs:
-                # Basic stats
-                added = diff_text.count('\n+') - diff_text.count('\n+++')
-                deleted = diff_text.count('\n-') - diff_text.count('\n---')
-                files_changed.append({
-                    "path": path,
-                    "added": added,
-                    "deleted": deleted,
-                    "type": "modified"
-                })
+    def discard(self, path: str) -> Dict[str, Any]:
+        """Undo unstaged changes of a file; an untracked file is deleted."""
+        full = self._path(path)
+        name = full.relative_to(self.repo_root).as_posix()
+        if name in compute_status(self.repo_root).untracked:
+            full.unlink()
         else:
-            # Initial commit: diff against empty tree
-            from deep.core.diff import _get_tree_entries_recursive
-            entries = _get_tree_entries_recursive(objs_dir, commit.tree_sha)
-            for path in entries:
-                files_changed.append({"path": path, "added": 0, "deleted": 0, "type": "added"})
+            from deep.commands.checkout_cmd import run
+            _run(run, target="--", paths=[str(full)])
+        return _done()
 
-        return {
-            "sha": sha,
-            "author": commit.author,
-            "message": commit.message,
-            "timestamp": commit.timestamp,
-            "parents": commit.parent_shas,
-            "files": files_changed
-        }
+    def discard_all(self) -> Dict[str, Any]:
+        """Go back to the last commit and delete untracked files."""
+        untracked = compute_status(self.repo_root).untracked
+        self.reset("HEAD", hard=True)
+        for name in untracked:
+            full = self.repo_root / name
+            if full.is_dir() and not full.is_symlink():
+                shutil.rmtree(full)
+            elif os.path.lexists(full):
+                full.unlink()
+        return _done()
 
-    def get_commit_details_v2(self, sha: str) -> Dict[str, Any]:
-        """Enhanced V2 commit details with semantic intelligence."""
-        return self._safe(self._get_commit_details_v2_internal, sha)
+    def reset(self, sha: str, hard: bool = False) -> Dict[str, Any]:
+        from deep.commands.reset_cmd import run
+        _run(run, commit=sha, hard=hard)
+        return _done()
 
-    def _get_commit_details_v2_internal(self, sha: str) -> Dict[str, Any]:
-        cm = CacheManager(self.dg_dir)
-        cached = cm.get_commit_semantics(sha)
-        if cached:
-            return cached
+    def commit(self, message: str, amend: bool = False, filepath: Optional[str] = None,
+               content: Optional[str] = None) -> Dict[str, Any]:
+        """Commit what is staged; optionally save and stage one file first."""
+        from deep.commands.commit_cmd import run
+        if not message or not message.strip():
+            raise StudioError("A commit message is required")
+        if filepath and content is not None:
+            self.save_file(filepath, content)
+            self.stage(filepath)
+        _run(run, message=message, amend=bool(amend))
+        return _done(sha=resolve_head(self.dg_dir))
 
-        # Start with V1 data
-        base_res = self.get_commit_details(sha)
-        base = base_res.get("data", {})
-        
-        from deep.storage.objects import read_object, Commit
-        from deep.core.diff import diff_trees
-        objs_dir = self.dg_dir / "objects"
-        commit = read_object(objs_dir, sha)
-        
-        # Semantic Enrichment
-        intents = set()
-        total_complexity = 0.0
-        is_breaking = False
-        
-        if commit.parent_shas:
-            parent_sha = commit.parent_shas[0]
-            diffs = diff_trees(self.dg_dir, parent_sha, sha)
-        else:
-            # Initial commit: diff against empty tree
-            from deep.core.diff import _get_tree_entries_recursive, diff_blobs
-            entries = _get_tree_entries_recursive(objs_dir, commit.tree_sha)
-            diffs = []
-            for path, blob_sha in entries.items():
-                res = diff_blobs(objs_dir, None, blob_sha, path)
-                if res: diffs.append((path, res))
-        
-        if diffs:
-            all_diff_text = ""
-            for path, diff_text in diffs:
-                # Bounded accumulation for memory protection
-                if len(all_diff_text) < 2000:
-                    all_diff_text += diff_text[:2000 - len(all_diff_text)]
-                
-                # If Python, do deep AST analysis
-                if path.endswith(".py"):
-                    from deep.core.diff import _get_tree_entries_recursive
-                    old_sha = None
-                    if commit.parent_shas:
-                        parent_commit = read_object(objs_dir, commit.parent_shas[0])
-                        old_entries = _get_tree_entries_recursive(objs_dir, parent_commit.tree_sha)
-                        old_sha = old_entries.get(path)
-                    
-                    new_entries = _get_tree_entries_recursive(objs_dir, commit.tree_sha)
-                    new_sha = new_entries.get(path)
-                    
-                    old_src = read_object(objs_dir, old_sha).data.decode('utf-8') if old_sha else ""
-                    new_src = read_object(objs_dir, new_sha).data.decode('utf-8') if new_sha else ""
-                    
-                    ast_data = analyzer.extract_ast_changes(old_src, new_src)
-                    intents.update(ast_data.get("intents", []))
-                    total_complexity = max(total_complexity, ast_data.get("complexity", 0.0))
-            
-            # General Classification
-            files = [f["path"] for f in base.get("files", [])]
-            primary_intent = analyzer.classify_change(files, all_diff_text)
-            intents.add(primary_intent)
-            
-            # SemVer / Breaking Change check
-            if "!" in base.get("message", "") or primary_intent == "security":
-                is_breaking = True
-            if any("breaking" in f.get("type", "").lower() for f in base.get("files", [])):
-                is_breaking = True
+    def stash_push(self, message: str = "") -> Dict[str, Any]:
+        from deep.core.stash import save_stash
+        with _command_lock:
+            if save_stash(self.repo_root, message or None) is None:
+                raise StudioError("There are no changes to stash")
+        return _done()
 
-        base["intent"] = ", ".join(sorted(list(intents))) if intents else "update"
-        base["risk"] = total_complexity
-        base["semver"] = "MAJOR" if is_breaking else ("MINOR" if "feat" in base["intent"] else "PATCH")
-        base["v"] = 2
-        
-        # Cache for future requests
-        cm.set_commit_semantics(sha, base)
-        return base
+    def stash_pop(self) -> Dict[str, Any]:
+        from deep.commands.stash_cmd import run
+        _run(run, action="pop")
+        return _done()
 
-    def checkout_branch_forced(self, name: str) -> Dict[str, Any]:
-        """Forced checkout to prevent UI stalls."""
-        return self._safe(self._checkout_forced_internal, name)
+    def suggest_message(self) -> Dict[str, Any]:
+        from deep.ai.assistant import Assistant
+        suggestion = Assistant(self.repo_root).commit_message()
+        if suggestion is None:
+            raise StudioError("Nothing is staged")
+        title, _, body = suggestion.text.partition("\n")
+        return {"title": title, "body": body.strip()}
 
-    def _checkout_forced_internal(self, name: str) -> Dict[str, Any]:
-        run_checkout(ns(target=name, force=True, branch=False, files=[]))
-        return {"status": "success", "branch": name}
+    # ── Branches and history ─────────────────────────────────────────
 
-    def create_branch(self, name: str) -> Dict[str, Any]:
-        return self._safe(self._create_branch_internal, name)
-
-    def _create_branch_internal(self, name: str) -> Dict[str, Any]:
-        run_branch(ns(name=name, start_point="HEAD", delete=False, files=[]))
-        return {"status": "success", "branch": name}
-
-    def merge_branch(self, branch: str) -> Dict[str, Any]:
-        return self._safe(self._merge_internal, branch)
-
-    def _merge_internal(self, branch: str) -> Dict[str, Any]:
-        run_merge(ns(branch=branch, files=[]))
-        return {"status": "success", "message": f"Merged {branch}"}
-
-    def get_diff(self, sha: Optional[str] = None, path: Optional[str] = None) -> Dict[str, Any]:
-        return self._safe(self._get_diff_internal, sha, path)
-
-    def _get_diff_internal(self, sha: Optional[str] = None, path: Optional[str] = None) -> Dict[str, Any]:
-        import sys
-        import io
-        import re
-        from deep.storage.objects import read_object, Commit
-        from deep.core.diff import diff_blobs, diff_trees, _get_tree_entries_recursive
-        
-        objs_dir = self.dg_dir / "objects"
-
-        # 1. Specialized Commit-File Diff (for Graph Detail Panel)
-        if sha and path:
-            commit = read_object(objs_dir, sha)
-            if not isinstance(commit, Commit): raise ValueError("Not a commit")
-            
-            s2 = None
-            # Find SHA in this commit's tree
-            entries2 = _get_tree_entries_recursive(objs_dir, commit.tree_sha)
-            s2 = entries2.get(path)
-
-            s1 = None
-            if commit.parent_shas:
-                parent = read_object(objs_dir, commit.parent_shas[0])
-                if isinstance(parent, Commit):
-                    entries1 = _get_tree_entries_recursive(objs_dir, parent.tree_sha)
-                    s1 = entries1.get(path)
-            
-            diff_text = diff_blobs(objs_dir, s1, s2, path) or ""
-            return {"diff": diff_text}
-
-        # 2. Standard Working Tree / Staged Diff
-        from deep.commands.diff_cmd import run as run_diff
-        old_stdout = sys.stdout
-        sys.stdout = mystdout = io.StringIO()
-        try:
-            # If a path is provided but no sha, diff working/staged for that path
-            files = [path] if path else []
-            run_diff(ns(cached=False, revisions=[], files=files))
-            run_diff(ns(cached=True, revisions=[], files=files))
-        except Exception:
-            pass
-        finally:
-            sys.stdout = old_stdout
-            
-        diff_text = mystdout.getvalue()
-        ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
-        diff_text = ansi_escape.sub('', diff_text)
-        return {"diff": diff_text}
-
-    def get_diff_v2(self, sha1: str, sha2: str) -> Dict[str, Any]:
-        """High-performance V2 diff retrieval from cache."""
-        return self._safe(self._get_diff_v2_internal, sha1, sha2)
-
-    def _get_diff_v2_internal(self, sha1: str, sha2: str) -> Dict[str, Any]:
-        cm = CacheManager(self.dg_dir)
-        cached_diff = cm.get_diff(sha1, sha2)
-        if cached_diff:
-            return {"diff": cached_diff, "cached": True, "v": 2}
-        
-        # Fallback to diff_trees (v1 logic)
-        from deep.core.diff import diff_trees
-        diffs = diff_trees(self.dg_dir, sha1, sha2)
-        combined = "\n".join(d[1] for d in diffs)
-        return {"diff": combined, "cached": False, "v": 2, "source": "v1_fallback"}
-
-    def get_branches_list(self) -> Dict[str, Any]:
-        """Simple flat list of branch names for dropdowns."""
-        return self._safe(self._get_branches_list_internal)
-
-    def _get_branches_list_internal(self) -> List[str]:
-        from deep.core.refs import list_branches
+    def get_branches(self) -> List[str]:
         return list_branches(self.dg_dir)
 
-    def get_branches_v2(self) -> Dict[str, Any]:
-        """V2 branch list via RepositorySnapshot."""
-        return self._safe(self._get_branches_v2_internal)
+    def checkout(self, name: str) -> Dict[str, Any]:
+        """Switch branches. Local changes that would be lost stop it."""
+        from deep.commands.checkout_cmd import run
+        if not name:
+            raise StudioError("A branch is required")
+        _run(run, target=name)
+        return _done(branch=name)
 
-    def _get_branches_v2_internal(self) -> List[str]:
-        snap = RepositorySnapshot(self.repo_root)
-        from deep.core.refs import list_branches
-        return list_branches(snap.dg_dir)
+    def create_branch(self, name: str) -> Dict[str, Any]:
+        from deep.commands.branch_cmd import run
+        if not name:
+            raise StudioError("A name is required")
+        _run(run, name=name)
+        return _done(branch=name)
 
-    # --- Collaboration Hub ---
+    def merge(self, branch: str) -> Dict[str, Any]:
+        from deep.commands.merge_cmd import run
+        if not branch:
+            raise StudioError("A branch is required")
+        _run(run, branch=branch)
+        return _done(message=f"Merged {branch}")
 
-    def get_prs_local(self) -> Dict[str, Any]:
-        return self._safe(self._get_prs_local_internal)
+    def get_graph(self) -> Dict[str, Any]:
+        """The newest commits of all branches, children before parents."""
+        from deep.core.dag import CommitDag
+        refs = {f"branch:{name}": get_branch(self.dg_dir, name) for name in list_branches(self.dg_dir)}
+        refs.update({f"tag:{name}": resolve_revision(self.dg_dir, name) for name in list_tags(self.dg_dir)})
+        refs["HEAD"] = resolve_head(self.dg_dir)
+        refs = {name: sha for name, sha in refs.items() if sha}
+        commits: List[Dict[str, Any]] = []
+        for sha in CommitDag(self.dg_dir).walk(sha for name, sha in refs.items() if not name.startswith("tag:")):
+            if len(commits) == MAX_COMMITS:
+                break
+            commit = self._commit(sha)
+            commits.append({"sha": sha, "author": commit.author, "message": commit.message,
+                            "parents": commit.parent_shas, "timestamp": commit.timestamp})
+        return {"commits": commits, "refs": refs}
 
-    def _get_prs_local_internal(self) -> Dict[str, Any]:
-        prs = self.pr_manager.list_prs()
-        return {"prs": [self._serialize_dc(p) for p in prs]}
+    def _commit(self, sha: str) -> Commit:
+        commit = read_object(self.objects_dir, sha)
+        if not isinstance(commit, Commit):
+            raise StudioError(f"{sha} is not a commit")
+        return commit
 
-    def get_issues_local(self) -> Dict[str, Any]:
-        return self._safe(self._get_issues_local_internal)
+    def _changes(self, sha: str) -> List[FileChange]:
+        """What a commit changed, relative to its first parent."""
+        parents = self._commit(sha).parent_shas
+        return tree_changes(self.dg_dir, parents[0] if parents else None, sha)
 
-    def _get_issues_local_internal(self) -> Dict[str, Any]:
-        issues = self.issue_manager.list_issues()
-        return {"issues": [self._serialize_dc(i) for i in issues]}
+    def get_commit(self, sha: str) -> Dict[str, Any]:
+        """Metadata and changed files."""
+        commit, changes = self._commit(sha), self._changes(sha)
+        files = []
+        for change in changes:
+            added, deleted = change.counts()
+            kind = "added" if change.old is None else "deleted" if change.new is None else "modified"
+            files.append({"path": change.path, "added": added, "deleted": deleted, "type": kind})
 
-    def _serialize_dc(self, obj: Any) -> Dict[str, Any]:
-        from dataclasses import asdict
-        data = asdict(obj)
-        # Normalize status -> state for frontend consistency
-        if "status" in data:
-            data["state"] = data["status"].upper() # VSCode style
-        
-        # Normalize PR description field
-        if "body" in data and "desc" not in data:
-            data["desc"] = data["body"]
-        
-        # Normalize PR reviews from Dict to List for easier frontend mapping
-        if "reviews" in data and isinstance(data["reviews"], dict):
-            review_list = []
-            approvals = 0
-            for author, r in data["reviews"].items():
-                state = r.get("status", "COMMENTED").upper()
-                if state == "APPROVED": approvals += 1
-                review_list.append({
-                    "reviewer": author,
-                    "state": state,
-                    "comment": r.get("comment", ""),
-                    "timestamp": r.get("timestamp", "")
-                })
-            data["reviews"] = review_list
-            data["isApproved"] = approvals >= data.get("approvals_required", 1)
-        
-        # Ensure events/timeline is always a list for the UI
-        if "events" not in data:
-            data["events"] = []
-        if "linked_prs" not in data:
-            data["linked_prs"] = []
-            
+        return {"sha": sha, "author": commit.author, "message": commit.message, "timestamp": commit.timestamp,
+                "parents": commit.parent_shas, "files": files}
+
+    def get_diff(self, sha: Optional[str] = None, path: Optional[str] = None) -> Dict[str, Any]:
+        """Diff of a commit, or of everything uncommitted; optionally one file."""
+        if sha:
+            changes = self._changes(sha)
+        else:
+            changes = working_tree_changes(self.repo_root) + index_changes(self.repo_root)
+        return {"diff": "".join(c.text for c in changes if path is None or c.path == path)}
+
+    # ── Pull requests and issues (local) ─────────────────────────────
+
+    @staticmethod
+    def _serialize(item: Any) -> Dict[str, Any]:
+        data = asdict(item)
+        data["state"] = data.get("status", "").upper()
+        data.setdefault("desc", data.get("body", ""))
+        data.setdefault("events", [])
+        data.setdefault("linked_prs", [])
+        if isinstance(data.get("reviews"), dict):
+            data["reviews"] = [{"reviewer": author, "state": review.get("status", "commented").upper(),
+                                "comment": review.get("comment", ""), "timestamp": review.get("timestamp", "")}
+                               for author, review in data["reviews"].items()]
+            data["isApproved"] = not item.merge_blockers()
         return data
 
-    def create_pr_enhanced(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        return self._safe(self._create_pr_enhanced_internal, data)
+    @staticmethod
+    def _id(value: Any) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise StudioError("A numeric ID is required") from None
 
-    def _create_pr_enhanced_internal(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        rev_list = [r.strip() for r in data.get("reviewers", "").split(",")] if data.get("reviewers") else []
+    def _me(self) -> str:
+        from deep.commands.pr_cmd import get_author
+        return get_author(self.repo_root)
+
+    def get_prs(self) -> Dict[str, Any]:
+        return {"prs": [self._serialize(pr) for pr in self.pr_manager.list_prs()]}
+
+    def get_issues(self) -> Dict[str, Any]:
+        return {"issues": [self._serialize(issue) for issue in self.issue_manager.list_issues()]}
+
+    def create_pr(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        head, base = data.get("head") or "", data.get("base") or "main"
+        for branch in (head, base):
+            if not get_branch(self.dg_dir, branch):
+                raise StudioError(f"Branch '{branch}' does not exist")
+        if head == base:
+            raise StudioError("A pull request needs two different branches")
         pr = self.pr_manager.create_pr(
-            title=data.get("title", "Untitled PR"),
-            author=data.get("author", "Deep Studio"),
-            head=data.get("head", ""),
-            base=data.get("base", "main"),
-            body=data.get("desc") or data.get("body", ""),
-            linked_issue=data.get("issue_id"),
-            requested_reviewers=rev_list
-        )
-        return {"status": "success", "id": pr.id}
+            title=data.get("title") or f"Merge {head} into {base}", author=self._me(), head=head, base=base,
+            body=data.get("desc") or data.get("body") or "",
+            linked_issue=self._id(data["issue_id"]) if data.get("issue_id") else None,
+            requested_reviewers=[r.strip() for r in (data.get("reviewers") or "").split(",") if r.strip()])
+        return _done(id=pr.id)
 
     def review_pr(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        return self._safe(self._review_pr_internal, data)
+        state = str(data.get("state", "")).lower()
+        if state not in ("approved", "changes_requested", "commented"):
+            raise StudioError(f"Unknown review state: {state or 'none'}")
+        self.pr_manager.add_review(self._id(data.get("pr_id")), self._me(), state, data.get("comment") or "")
+        return _done()
 
-    def _review_pr_internal(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        self.pr_manager.add_review(int(data.get("pr_id")), "Deep Studio", data.get("state"), data.get("comment", ""))
-        return {"status": "success"}
+    def merge_pr(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        pr_id = self._id(data.get("pr_id"))
+        pr = self.pr_manager.get_pr(pr_id)
+        if pr is None:
+            raise StudioError(f"PR #{pr_id} not found")
+        blockers = pr.merge_blockers()
+        if blockers:
+            raise StudioError("Cannot merge: " + "; ".join(blockers))
+        with _command_lock:
+            self.pr_manager.merge_pr(pr_id)
+        return _done()
 
-    def merge_local_pr(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        return self._safe(self._merge_local_pr_internal, data)
+    def comment_pr(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        self.pr_manager.add_thread(self._id(data.get("pr_id")), self._me(), data.get("text") or "")
+        return _done()
 
-    def _merge_local_pr_internal(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        self.pr_manager.merge_pr(int(data.get("pr_id")))
-        return {"status": "success"}
+    def reply_pr(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        self.pr_manager.add_reply(self._id(data.get("pr_id")), self._id(data.get("thread_id")), self._me(),
+                                  data.get("text") or "")
+        return _done()
 
-    def add_pr_comment(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        return self._safe(self._add_pr_comment_internal, data)
-
-    def _add_pr_comment_internal(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        self.pr_manager.add_thread(int(data.get("pr_id")), "Deep Studio", data.get("text"))
-        return {"status": "success"}
-
-    def add_pr_reply(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        return self._safe(self._add_pr_reply_internal, data)
-
-    def _add_pr_reply_internal(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        self.pr_manager.add_reply(int(data.get("pr_id")), int(data.get("thread_id")), "Deep Studio", data.get("text"))
-        return {"status": "success"}
-
-    def resolve_pr_thread(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        return self._safe(self._resolve_pr_thread_internal, data)
-
-    def _resolve_pr_thread_internal(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        self.pr_manager.resolve_thread(int(data.get("pr_id")), int(data.get("thread_id")))
-        return {"status": "success"}
+    def resolve_pr(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        self.pr_manager.resolve_thread(self._id(data.get("pr_id")), self._id(data.get("thread_id")))
+        return _done()
 
     def create_issue(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        return self._safe(self._create_issue_internal, data)
-
-    def _create_issue_internal(self, data: Dict[str, Any]) -> Dict[str, Any]:
         issue = self.issue_manager.create_issue(
-            title=data.get("title", "Untitled"),
-            description=data.get("body", ""),
-            type=data.get("type", "task"),
-            author=data.get("author", "Deep Studio"),
-            priority=data.get("priority", "Medium")
-        )
-        return {"status": "success", "id": issue.id}
+            title=data.get("title") or "Untitled", description=data.get("body") or "",
+            type=data.get("type") or "task", author=self._me(), priority=data.get("priority") or "Medium")
+        return _done(id=issue.id)
 
     def manage_issue(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        return self._safe(self._manage_issue_internal, data)
-
-    def _manage_issue_internal(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        id = int(data.get("issue_id"))
-        action = data.get("action")
-        if action == "close": self.issue_manager.close_issue(id)
-        elif action == "reopen": self.issue_manager.reopen_issue(id)
-        return {"status": "success"}
-
-# Global namespace helper is already defined at line 17.
+        actions = {"close": self.issue_manager.close_issue, "reopen": self.issue_manager.reopen_issue}
+        if data.get("action") not in actions:
+            raise StudioError("Unknown action")
+        actions[data["action"]](self._id(data.get("issue_id")))
+        return _done()
 
 
-def api_stage_file(data):
+# ── Editor helpers ───────────────────────────────────────────────────
+# Completion and go-to-definition need jedi, formatting Python needs autopep8:
+# ``pip install deep-vcs[studio]``. Without them they do nothing.
+
+def format_code(code: str, language: str) -> Dict[str, Any]:
+    if language == "json":
+        import json
+        try:
+            return _done(formatted=json.dumps(json.loads(code), indent=4, ensure_ascii=False) + "\n")
+        except ValueError as exc:
+            raise StudioError(f"Invalid JSON: {exc}") from None
+    if language == "python":
+        try:
+            import autopep8  # type: ignore[import-not-found]
+        except ImportError:
+            raise StudioError("Formatting Python needs autopep8: pip install deep-vcs[studio]") from None
+        return _done(formatted=autopep8.fix_code(code))
+    raise StudioError(f"No formatter for {language or 'this language'}")
+
+
+def analyze_code(code: str, language: str) -> Dict[str, Any]:
+    """Syntax errors of Python code, in the form the editor expects."""
+    diagnostics = []
+    if language == "python":
+        try:
+            ast.parse(code)
+        except SyntaxError as exc:
+            diagnostics.append({"line": exc.lineno or 1, "column": exc.offset or 1, "message": exc.msg, "severity": 8})
+        except ValueError as exc:
+            diagnostics.append({"line": 1, "column": 1, "message": str(exc), "severity": 8})
+    return _done(diagnostics=diagnostics)
+
+
+def _script(data: Dict[str, Any]) -> Any:
     try:
-        from deep.commands import add_cmd
+        import jedi  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return jedi.Script(data.get("code") or "")
 
-        filepath = data.get("filepath") or data.get("file")
 
-        if not filepath:
-            return {"success": False, "error": "Filepath required"}
+def complete_code(data: Dict[str, Any]) -> Dict[str, Any]:
+    script = _script(data)
+    if script is None:
+        return _done(completions=[])
+    kinds = {"class": 5, "function": 1, "instance": 4, "module": 8, "keyword": 17, "statement": 4, "param": 4}
+    found = script.complete(data.get("line") or 1, max(0, (data.get("column") or 1) - 1))
+    return _done(completions=[{"label": c.name, "kind": kinds.get(c.type, 9), "insertText": c.name,
+                               "detail": c.type, "documentation": ""} for c in found[:100]])
 
-        add_cmd.run(ns(files=[filepath]))
-        return {"success": True}
 
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-def api_unstage_file(data):
-    try:
-        from deep.core.repository import find_repo
-        from deep.core.constants import DEEP_DIR
-        from deep.storage.index import read_index, write_index, remove_multiple_from_index, DeepIndexEntry
-        from deep.core.refs import resolve_head
-        from deep.storage.objects import read_object, Commit
-        
-        import struct
-        import hashlib
-
-        filepath = data.get("filepath") or data.get("file")
-        if not filepath: return {"error": "Filepath required"}
-        clean_path = filepath.lstrip('/').replace('\\', '/')
-
-        repo_root = find_repo()
-        dg_dir = repo_root / DEEP_DIR
-
-        head_sha = resolve_head(dg_dir)
-        objects_dir = dg_dir / "objects"
-        
-        head_files = {}
-        if head_sha:
-            try:
-                commit = read_object(objects_dir, head_sha)
-                if isinstance(commit, Commit):
-                    from deep.commands.reset_cmd import _get_tree_files
-                    head_files = _get_tree_files(objects_dir, commit.tree_sha)
-            except Exception: pass
-            
-        if clean_path in head_files:
-            # File existed in HEAD. Restore the index entry to the HEAD version.
-            sha = head_files[clean_path]
-            idx = read_index(dg_dir)
-            idx.entries[clean_path] = DeepIndexEntry(
-                content_hash=sha,
-                mtime_ns=0,  # Dummy value to force status recalculation
-                size=0,
-                path_hash=struct.unpack(">Q", hashlib.sha256(clean_path.encode()).digest()[:8])[0]
-            )
-            write_index(dg_dir, idx)
-        else:
-            # File is a new addition. Unstaging means dropping it from the index entirely.
-            remove_multiple_from_index(dg_dir, [clean_path])
- 
-        return {"success": True}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-def api_unstage_all():
-    try:
-        from deep.commands import reset_cmd
-        # Native reset HEAD without paths unstages everything
-        reset_cmd.run(ns(commit="HEAD", hard=False, soft=False, mixed=True))
-        return {"success": True}
-    except Exception as e: return {"success": False, "error": str(e)}
-
-def api_discard_file(filepath):
-    try:
-        import os
-        from deep.core.repository import find_repo
-        from deep.commands import checkout_cmd
-        from deep.core.status import compute_status
-        
-        if not filepath: return {"success": False, "error": "Filepath required"}
-        
-        repo_root = find_repo()
-        full_path = repo_root / filepath
-        clean_path = filepath.replace('\\', '/')
-
-        # 1. Check if the file is completely untracked
-        status = compute_status(repo_root)
-        is_untracked = clean_path in status.untracked
-        
-        if is_untracked:
-            # Discarding an untracked file means deleting it entirely (VSCode Parity)
-            if full_path.exists():
-                os.remove(full_path)
-        else:
-            # 2. For tracked files, restore them from HEAD
-            try:
-                checkout_cmd.run(ns(target="HEAD", paths=[filepath], force=True))
-            except Exception:
-                pass # Ignore internal CLI errors if restore fails
-                
-        return {"success": True}
-    except Exception as e: 
-        return {"success": False, "error": str(e)}
-
-def api_discard_all():
-    try:
-        from deep.core.status import compute_status
-        from deep.core.repository import find_repo
-        from deep.commands import checkout_cmd
-        import os, shutil
-
-        repo_root = find_repo()
-        status = compute_status(repo_root)
-
-        # 1. Delete untracked files
-        for f in status.untracked:
-            p = repo_root / f
-            if p.exists():
-                if p.is_file():
-                    os.remove(p)
-                elif p.is_dir():
-                    shutil.rmtree(p)
-
-        # 2. Revert tracked changes to HEAD
-        checkout_cmd.run(ns(target="HEAD", paths=["."], force=True))
-
-        return {"success": True}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-def api_ai_suggest():
-    try:
-        from deep.core.repository import find_repo
-        from deep.ai.assistant import DeepAI
-        
-        repo_root = find_repo()
-        ai = DeepAI(repo_root)
-        suggestion = ai.suggest_commit_message()
-        
-        if suggestion:
-            msg = suggestion.text # It's .text in assistant.py AISuggestion
-            parts = msg.split('\n', 1)
-            title = parts[0].strip()
-            body = parts[1].strip() if len(parts) > 1 else ""
-            return {"success": True, "data": {"title": title, "body": body}}
-        else:
-            return {"success": False, "error": "AI could not generate a suggestion."}
-    except Exception as e: return {"success": False, "error": str(e)}
-
-def api_stash_push(data=None):
-    if data is None: data = {}
-    try:
-        from deep.commands import stash_cmd
-        message = data.get("message", "Studio Stash")
-        stash_cmd.run(ns(action="push", message=message))
-        return {"success": True}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-def api_stash_pop(data=None):
-    if data is None: data = {}
-    try:
-        from deep.commands import stash_cmd
-        stash_cmd.run(ns(action="pop"))
-        return {"success": True}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-def perform_commit(filepath, content, message, amend=False):
-    try:
-        from deep.commands import add_cmd, commit_cmd
-        from deep.core.repository import find_repo
-
-        repo_root = find_repo()
-
-        if filepath and content is not None:
-            with open(repo_root / filepath, 'w', encoding='utf-8') as f:
-                f.write(content)
-
-            add_cmd.run(ns(files=[filepath]))
-
-        commit_cmd.run(ns(
-            message=message,
-            ai=False,
-            allow_empty=True,
-            all=False,
-            files=[],
-            amend=amend
-        ))
- 
-        return {"success": True}
- 
-    except (Exception, DeepCLIException) as e:
-        msg = getattr(e, "message", str(e)) if not isinstance(e, DeepCLIException) else f"CLI Exit {e.code}"
-        return {"success": False, "error": msg}
+def find_definition(data: Dict[str, Any]) -> Dict[str, Any]:
+    script = _script(data)
+    names = script.goto(data.get("line") or 1, max(0, (data.get("column") or 1) - 1)) if script else []
+    here = [n for n in names if n.module_path is None and n.line]
+    return _done(definition={"line": here[0].line, "column": here[0].column + 1} if here else None)

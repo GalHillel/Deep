@@ -1,271 +1,200 @@
 """
 deep.web.dashboard
-~~~~~~~~~~~~~~~~~~~~~~
-HTTP server for the Deep Studio dashboard (Final Overhaul).
+~~~~~~~~~~~~~~~~~~
+
+The local HTTP server of Deep Studio.
+
+The API can change files, so it must not be usable by other web sites open in
+the same browser. Requests are answered only when their ``Host`` is the address
+the server runs at (this stops DNS rebinding) and their ``Origin``, if any, is
+Studio itself (this stops cross-site requests). No CORS headers are sent.
 """
 
 from __future__ import annotations
+
 import json
 import os
-import traceback
-import urllib.parse
-from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
-from typing import ClassVar, Any
+from typing import Any, Callable, ClassVar, Dict, Set
+from urllib.parse import parse_qsl, urlsplit
 
 from deep.core.constants import DEEP_DIR
-from deep.core.errors import DeepCLIException
+from deep.core.errors import DeepCLIException, DeepError
+from deep.web import services
 from deep.web.services import DashboardService
 
 STATIC_DIR = Path(__file__).parent / "static"
+STATIC_FILES = {"/": ("index.html", "text/html"), "/index.html": ("index.html", "text/html"),
+                "/app.js": ("app.js", "text/javascript")}
+MAX_BODY = 16 * 1024 * 1024
 
-class DashboardHandler(SimpleHTTPRequestHandler):
-    """Serve the Deep Studio dashboard SPA and REST API."""
+# The user interface loads these libraries from public CDNs.
+_CDN = "https://cdn.tailwindcss.com https://unpkg.com https://cdnjs.cloudflare.com"
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        f"default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' {_CDN}; "
+        f"style-src 'self' 'unsafe-inline' {_CDN} https://fonts.googleapis.com; "
+        "font-src 'self' data: https://cdnjs.cloudflare.com https://fonts.gstatic.com; img-src 'self' data:; "
+        "connect-src 'self' https://cdnjs.cloudflare.com; worker-src 'self' blob: data:; object-src 'none'; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+Args = Dict[str, Any]
+Route = Callable[[DashboardService, Args], Any]
+
+GET: Dict[str, Route] = {
+    "/api/health": lambda s, q: {"status": "healthy", "pid": os.getpid()},
+    "/api/status": lambda s, q: s.get_status(),
+    "/api/tree": lambda s, q: s.get_tree(),
+    "/api/file": lambda s, q: s.get_file(q.get("path", "")),
+    "/api/graph": lambda s, q: s.get_graph(),
+    "/api/branches": lambda s, q: s.get_branches(),
+    "/api/diff": lambda s, q: s.get_diff(q.get("sha"), q.get("path")),
+    "/api/commit/details": lambda s, q: s.get_commit(q.get("sha", "")),
+    "/api/prs/local": lambda s, q: s.get_prs(),
+    "/api/issues/local": lambda s, q: s.get_issues(),
+    "/api/ai/suggest": lambda s, q: s.suggest_message(),
+}
+
+POST: Dict[str, Route] = {
+    "/api/file/save": lambda s, b: s.save_file(b.get("filepath") or b.get("path"), b.get("content")),
+    "/api/item/create": lambda s, b: s.create_item(b.get("path"), b.get("type")),
+    "/api/item/rename": lambda s, b: s.rename_item(b.get("path"), b.get("new_name")),
+    "/api/item/delete": lambda s, b: s.delete_item(b.get("path")),
+    "/api/stage": lambda s, b: s.stage(b.get("filepath") or b.get("file")),
+    "/api/unstage": lambda s, b: s.unstage(b.get("filepath") or b.get("file")),
+    "/api/unstage_all": lambda s, b: s.unstage_all(),
+    "/api/discard": lambda s, b: s.discard(b.get("filepath")),
+    "/api/discard_all": lambda s, b: s.discard_all(),
+    "/api/commit": lambda s, b: s.commit(b.get("message"), b.get("amend", False), b.get("filepath"),
+                                         b.get("content")),
+    "/api/reset": lambda s, b: s.reset(b.get("sha"), hard=bool(b.get("hard"))),
+    "/api/stash/push": lambda s, b: s.stash_push(b.get("message") or ""),
+    "/api/stash/pop": lambda s, b: s.stash_pop(),
+    "/api/branch/checkout": lambda s, b: s.checkout(b.get("branch") or b.get("name")),
+    "/api/branch/create": lambda s, b: s.create_branch(b.get("name")),
+    "/api/merge": lambda s, b: s.merge(b.get("branch")),
+    "/api/pr/create": lambda s, b: s.create_pr(b),
+    "/api/pr/review": lambda s, b: s.review_pr(b),
+    "/api/pr/merge": lambda s, b: s.merge_pr(b),
+    "/api/pr/comment": lambda s, b: s.comment_pr(b),
+    "/api/pr/reply": lambda s, b: s.reply_pr(b),
+    "/api/pr/resolve": lambda s, b: s.resolve_pr(b),
+    "/api/issue/create": lambda s, b: s.create_issue(b),
+    "/api/issue/manage": lambda s, b: s.manage_issue(b),
+    "/api/language/format": lambda s, b: services.format_code(b.get("code") or "", b.get("language") or ""),
+    "/api/language/analyze": lambda s, b: services.analyze_code(b.get("code") or "", b.get("language") or ""),
+    "/api/language/complete": lambda s, b: services.complete_code(b),
+    "/api/language/definition": lambda s, b: services.find_definition(b),
+}
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    """Serves the page and the JSON API."""
 
     repo_root: ClassVar[Path]
+    hosts: ClassVar[Set[str]] = set()
+    server_version = "DeepStudio"
+    sys_version = ""
 
-    def get_service(self) -> DashboardService:
-        """Create a new service instance per request for thread safety."""
-        dg_dir = self.repo_root / DEEP_DIR
-        return DashboardService(dg_dir, self.repo_root)
+    def log_message(self, format: str, *args: Any) -> None:
+        """No request log: it would hide the messages that matter."""
 
-    def log_message(self, format, *args):
-        """Mute standard HTTP logging to keep terminal clean."""
-        pass
-
-    def send_json(self, data: dict[str, Any], status: int = 200):
-        """Standard JSON response sender with error awareness."""
-        try:
-            body = json.dumps(data, default=str).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(body)
-        except Exception as e:
-            print(f"Deep Studio: failed to send response: {e}", file=__import__('sys').stderr)
-
-    def _serve_file(self, path: Path, content_type: str):
-        try:
-            data = path.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-        except Exception:
-            self.send_error(500)
-
-    def do_GET(self):
-        try:
-            parsed = urlparse(self.path)
-            path = parsed.path.lower().rstrip("/")
-            if not path: path = "/"
-            qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
-
-            # V2 SAFE CALL HELPER
-            def _call_v2_safe(v2_fn, v1_fn, *args, **kwargs):
-                try:
-                    return v2_fn(*args, **kwargs)
-                except Exception as e:
-                    pass  # Silently fall back to V1
-                    return v1_fn(*args, **kwargs)
-
-            if path == "" or path == "/" or path == "/index.html":
-                return self._serve_file(STATIC_DIR / "index.html", "text/html")
-            elif path == "/api/health": return self.send_json({"success": True, "status": "healthy"})
-            elif path == "/api/work": return self.send_json(self.get_service().get_full_status())
-            elif path == "/api/tree": return self.send_json(self.get_service().get_tree())
-            elif path == "/api/prs/local": return self.send_json(self.get_service().get_prs_local())
-            elif path == "/api/issues/local": return self.send_json(self.get_service().get_issues_local())
-            elif path == "/api/file":
-                filepath = qs.get("path")
-                if not filepath: return self.send_json({"success": False, "error": "Missing path"}, 400)
-                decoded_path = urllib.parse.unquote(filepath)
-                # Security: Path Traversal hardening
-                try:
-                    (self.repo_root / decoded_path.lstrip("/")).resolve().relative_to(self.repo_root.resolve())
-                except ValueError:
-                    return self.send_json({"success": False, "error": "Path traversal denied"}, 403)
-                return self.send_json(self.get_service().get_file_content(decoded_path))
-            
-            # --- V2 DEFAULT ENDPOINTS ---
-            elif path == "/api/graph": 
-                svc = self.get_service()
-                return self.send_json(_call_v2_safe(svc.get_graph_v2, svc.get_graph))
-            elif path == "/api/branches": 
-                svc = self.get_service()
-                return self.send_json(_call_v2_safe(svc.get_branches_v2, svc.get_branches_list))
-            elif path == "/api/diff": 
-                svc = self.get_service()
-                sha = qs.get("sha")
-                diff_path = qs.get("path")
-                if diff_path:
-                    try:
-                        (self.repo_root / diff_path.lstrip("/")).resolve().relative_to(self.repo_root.resolve())
-                    except ValueError:
-                        return self.send_json({"success": False, "error": "Path traversal denied"}, 403)
-                if sha:
-                    from deep.storage.objects import read_object, Commit
-                    try:
-                        commit = read_object(svc.dg_dir / "objects", sha)
-                        if commit.parent_shas:
-                            return self.send_json(_call_v2_safe(svc.get_diff_v2, svc.get_diff, commit.parent_shas[0], sha))
-                    except: pass
-                return self.send_json(svc.get_diff(sha, diff_path))
-
-            # --- EXPLICIT V2 ENDPOINTS ---
-            elif path == "/api/v2/commits": return self.send_json(self.get_service().get_graph_v2())
-            elif path == "/api/v2/branches": return self.send_json(self.get_service().get_branches_v2())
-            elif path == "/api/v2/diff": return self.send_json(self.get_service().get_diff_v2(qs.get("sha1", ""), qs.get("sha2", "")))
-
-            # --- LEGACY DETAILS ---
-            elif path == "/api/commit/details": 
-                svc = self.get_service()
-                return self.send_json(_call_v2_safe(svc.get_commit_details_v2, svc.get_commit_details, qs.get("sha", "")))
-            elif path == "/api/status": return self.send_json(self.get_service().get_full_status())
-            elif path == "/api/ai/suggest":
-                from deep.web.services import api_ai_suggest
-                return self.send_json(api_ai_suggest())
-            elif path.startswith("/api/"):
-                return self.send_json({"success": False, "error": f"API route not found: {path}"}, 404)
-
-            fpath = STATIC_DIR / path.lstrip("/")
-            if fpath.exists() and fpath.is_file():
-                ctype = "text/css" if fpath.suffix == ".css" else \
-                        "application/javascript" if fpath.suffix == ".js" else \
-                        "text/plain"
-                return self._serve_file(fpath, ctype)
-            
-            return self.send_error(404)
-        except (Exception, DeepCLIException) as e:
-            print(f"Deep Studio GET error: {e}", file=__import__('sys').stderr)
-            msg = getattr(e, "message", str(e)) if not isinstance(e, DeepCLIException) else f"CLI Exit {e.code}"
-            return self.send_json({"success": False, "error": f"Server GET Error: {msg}"}, 500)
-
-    def do_POST(self):
-        try:
-            parsed = urlparse(self.path)
-            path = parsed.path.lower().strip().rstrip("/")
-            if not path: path = "/"
-            content_length = int(self.headers.get("Content-Length", 0))
-            body = {}
-            if content_length > 0:
-                try:
-                    body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-                except Exception:
-                    return self.send_json({"success": False, "error": "Invalid JSON"}, 400)
-
-            # FINAL ROUTES
-            if path == "/api/commit":
-                from deep.web.services import perform_commit
-                return self.send_json(perform_commit(body.get("filepath"), body.get("content"), body.get("message"), body.get("amend", False)))
-            elif "/api/stash/push" in path:
-                from deep.web.services import api_stash_push
-                return self.send_json(api_stash_push(body))
-            elif "/api/stash/pop" in path:
-                from deep.web.services import api_stash_pop
-                return self.send_json(api_stash_pop(body))
-            elif path == "/api/item/create": return self.send_json(self.get_service().create_item(body.get("path"), body.get("type")))
-            elif path == "/api/file/save": 
-                filepath = body.get("filepath") or body.get("path", "")
-                try:
-                    (self.repo_root / filepath.lstrip("/")).resolve().relative_to(self.repo_root.resolve())
-                except ValueError:
-                    return self.send_json({"success": False, "error": "Path traversal denied"}, 403)
-                return self.send_json(self.get_service().save_file_only(filepath, body.get("content", "")))
-            elif path == "/api/stage": 
-                from deep.web.services import api_stage_file
-                return self.send_json(api_stage_file(body))
-            elif path == "/api/unstage": 
-                from deep.web.services import api_unstage_file
-                return self.send_json(api_unstage_file(body))
-            elif path == '/api/unstage_all':
-                from deep.web.services import api_unstage_all
-                return self.send_json(api_unstage_all())
-            elif path == '/api/discard':
-                from deep.web.services import api_discard_file
-                return self.send_json(api_discard_file(body.get('filepath')))
-            elif path == '/api/discard_all':
-                from deep.web.services import api_discard_all
-                return self.send_json(api_discard_all())
-            elif path == "/api/branch/checkout": return self.send_json(self.get_service().checkout_branch_forced(body.get("branch") or body.get("name", "")))
-            elif path == "/api/branch/create": return self.send_json(self.get_service().create_branch(body.get("name", "")))
-            elif path == "/api/merge": return self.send_json(self.get_service().merge_branch(body.get("branch") or body.get("name", "")))
-            elif path == "/api/pr/create": return self.send_json(self.get_service().create_pr_enhanced(body))
-            elif path == "/api/pr/review": return self.send_json(self.get_service().review_pr(body))
-            elif path == "/api/pr/merge": return self.send_json(self.get_service().merge_local_pr(body))
-            elif path == "/api/pr/comment": return self.send_json(self.get_service().add_pr_comment(body))
-            elif path == "/api/pr/reply": return self.send_json(self.get_service().add_pr_reply(body))
-            elif path == "/api/pr/resolve": return self.send_json(self.get_service().resolve_pr_thread(body))
-            elif path == "/api/issue/create": return self.send_json(self.get_service().create_issue(body))
-            elif path == "/api/issue/manage": return self.send_json(self.get_service().manage_issue(body))
-            elif path == "/api/item/create": return self.send_json(self.get_service().create_item(body.get("path"), body.get("type")))
-            elif path == "/api/item/rename": return self.send_json(self.get_service().rename_item(body.get("path"), body.get("new_name")))
-            elif path == "/api/item/delete": return self.send_json(self.get_service().delete_item(body.get("path")))
-            elif path == '/api/language/format':
-                from deep.web.services import api_lang_format
-                return self.send_json(api_lang_format(body.get('code', ''), body.get('language', '')))
-            elif path == '/api/language/analyze':
-                from deep.web.services import api_lang_analyze
-                return self.send_json(api_lang_analyze(body.get('code', ''), body.get('language', '')))
-            elif path == '/api/language/complete':
-                from deep.web.services import api_lang_complete
-                return self.send_json(api_lang_complete(body))
-            elif path == '/api/language/definition':
-                from deep.web.services import api_lang_definition
-                return self.send_json(api_lang_definition(body))
-            elif path.startswith("/api/"):
-                return self.send_json({"success": False, "error": f"API POST route not found: {path}"}, 404)
-        except (Exception, DeepCLIException) as e:
-            print(f"Deep Studio POST error: {e}", file=__import__('sys').stderr)
-            msg = getattr(e, "message", str(e)) if not isinstance(e, DeepCLIException) else f"CLI Exit {e.code}"
-            return self.send_json({"success": False, "error": f"Server POST Error: {msg}"}, 500)
-
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+    def _send(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in SECURITY_HEADERS.items():
+            self.send_header(name, value)
         self.end_headers()
+        try:
+            self.wfile.write(body)
+        except ConnectionError:
+            pass  # the browser went away
 
-def _tree_entries_flat(objects_dir, tree_sha, prefix=""):
-    """Helper used by AI and search to get a flat list of tree entries."""
-    from deep.storage.objects import read_object, Tree
-    entries = {}
-    try:
-        tree = read_object(objects_dir, tree_sha)
-        if not isinstance(tree, Tree): return {}
-        for entry in tree.entries:
-            full_name = f"{prefix}/{entry.name}" if prefix else entry.name
-            if entry.mode == "40000": # Directory
-                entries.update(_tree_entries_flat(objects_dir, entry.sha, full_name))
-            else:
-                entries[full_name] = entry.sha
-    except Exception: pass
-    return entries
+    def _json(self, data: Any, status: int = 200) -> None:
+        self._send(status, json.dumps(data, default=str).encode("utf-8"), "application/json")
 
-def _get_repo_dg_dir(base_dir: Path, repo_name: str) -> Path:
-    """Security helper to resolve repository .deep directory from a base path."""
-    # Prevent basic traversals and normalize
-    safe_name = repo_name.lstrip('/').replace('\\', '/')
-    repo_path = (base_dir / safe_name).resolve()
-    base_resolved = base_dir.resolve()
-    
-    # Crucial Security Check: Ensure the resolved path stays within base_dir
-    if not str(repo_path).startswith(str(base_resolved)):
-        raise ValueError("Security Violation: Path traversal detected")
-        
-    return repo_path / DEEP_DIR
+    def _error(self, status: int, message: str) -> None:
+        self._json({"success": False, "error": message}, status)
 
-def start_dashboard(repo_root: Path, host: str = "127.0.0.1", port: int = 9000):
-    """Start the Web Dashboard HTTP server."""
-    DashboardHandler.repo_root = repo_root
+    def _trusted(self) -> bool:
+        host = (self.headers.get("Host") or "").lower()
+        origin = self.headers.get("Origin")
+        if host in self.hosts and (origin is None or origin.lower() == f"http://{host}"):
+            return True
+        self._error(403, "Request refused: it did not come from Deep Studio")
+        return False
 
-    server = ThreadingHTTPServer((host, port), DashboardHandler)
-    print(f"Deep Studio running at http://{host}:{port}")
-    try: server.serve_forever()
-    except KeyboardInterrupt: pass
-    finally: server.server_close()
+    def _call(self, route: Route, args: Args) -> None:
+        try:
+            self._json({"success": True, "data": route(DashboardService(self.repo_root / DEEP_DIR, self.repo_root),
+                                                       args)})
+        except PermissionError as exc:
+            self._error(403, str(exc))
+        except (DeepError, ValueError, OSError) as exc:
+            self._json({"success": False, "error": str(exc)})
+        except (Exception, DeepCLIException) as exc:
+            print(f"Deep Studio: internal error at {self.path}: {exc!r}", file=sys.stderr)
+            self._error(500, "Internal error; see the terminal that runs Deep Studio")
+
+    def do_GET(self) -> None:
+        if not self._trusted():
+            return
+        url = urlsplit(self.path)
+        if url.path in STATIC_FILES:
+            name, content_type = STATIC_FILES[url.path]
+            self._send(200, (STATIC_DIR / name).read_bytes(), content_type)
+        elif url.path in GET:
+            self._call(GET[url.path], dict(parse_qsl(url.query)))
+        else:
+            self._error(404, f"Not found: {url.path}")
+
+    def do_POST(self) -> None:
+        if not self._trusted():
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if not 0 <= length <= MAX_BODY:
+            self.close_connection = True
+            return self._error(413, "The request is too large")
+        raw = self.rfile.read(length)
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            return self._error(400, "Invalid JSON")
+        path = urlsplit(self.path).path
+        if path not in POST:
+            return self._error(404, f"Not found: {path}")
+        self._call(POST[path], body)
+
+
+def create_server(repo_root: Path, host: str = "127.0.0.1", port: int = 9000) -> ThreadingHTTPServer:
+    """Bind the server; ``port`` 0 picks a free one."""
+    handler = type("Handler", (DashboardHandler,), {"repo_root": repo_root.resolve()})
+    server = ThreadingHTTPServer((host, port), handler)
+    server.daemon_threads = True
+    bound = server.server_address[1]
+    handler.hosts = {f"{name}:{bound}" for name in {host, "127.0.0.1", "localhost"}}  # type: ignore[attr-defined]
+    return server
+
+
+def start_dashboard(repo_root: Path, host: str = "127.0.0.1", port: int = 9000) -> None:
+    """Run Deep Studio until Ctrl+C."""
+    os.chdir(repo_root)  # the commands behind the buttons look for the repository from here
+    with create_server(repo_root, host, port) as server:
+        print(f"Deep Studio running at http://{host}:{server.server_address[1]}  (Ctrl+C stops it)", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass

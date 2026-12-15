@@ -5,7 +5,7 @@
     <title>Deep Studio</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <script type="text/javascript" src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+    <script type="text/javascript" src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.36.1/min/vs/loader.js"></script>
     <style>
         body { background-color: #0b0f19; color: #e5e7eb; font-family: -apple-system, system-ui, sans-serif; overflow: hidden; }
@@ -70,7 +70,7 @@
             animation: flowDiff 3s infinite linear;
         }
 
-        /* --- Elite Graph Styles --- */
+        /* Graph */
         .graph-toolbar {
             position: absolute;
             top: 20px;
@@ -128,24 +128,6 @@
             <div id="nav-issues" class="activity-icon" onclick="App.switchTab('issues')" title="Issues"><i class="fa-regular fa-circle-dot text-xl"></i></div>
         </nav>
 
-        <aside id="explorer-sidebar" class="w-64 bg-slate-900 border-r border-slate-800 flex flex-col z-10 shrink-0">
-            <div class="h-10 flex items-center justify-between px-3 border-b border-slate-800 shadow-sm shrink-0 select-none">
-                <span class="text-xs font-bold tracking-wider text-slate-200 uppercase truncate" id="explorer-project-name">PROJECT</span>
-                <div class="flex items-center gap-2 text-slate-500">
-                    <button onclick="App.createItem('file')" title="New File..." class="hover:text-cyan-400 p-1 rounded transition-colors">
-                        <i class="fa-solid fa-file-medical text-sm"></i>
-                    </button>
-                    <button onclick="App.createItem('folder')" title="New Folder..." class="hover:text-cyan-400 p-1 rounded transition-colors">
-                        <i class="fa-solid fa-folder-plus text-sm"></i>
-                    </button>
-                </div>
-            </div>
-            
-            <div id="sidebar-content" class="flex-1 overflow-y-auto p-2 scrollbar-hide">
-                <!-- File Tree Injected Here -->
-            </div>
-        </aside>
-
         <main class="flex-1 bg-[#0b0f19] relative">
             
             <div id="panel-code" class="panel flex-row h-full w-full bg-[#0b0f19] text-slate-300 font-sans text-[13px] hidden relative">
@@ -153,7 +135,7 @@
                 <!-- Sidebar Explorer -->
                 <div class="w-64 bg-slate-900/40 backdrop-blur-sm border-r border-slate-800 flex flex-col shrink-0 z-10 transition-all select-none">
                     <div class="h-9 flex items-center justify-between px-4 font-bold text-[11px] uppercase tracking-wider text-slate-400">
-                        <span id="editor-sb-title">Explorer</span>
+                        <span id="editor-sb-title" class="truncate">Explorer</span>
                         <div class="flex gap-2">
                             <i class="fa-solid fa-file-medical cursor-pointer hover:text-cyan-400 transition-colors" onclick="EditorEngine.promptCreate('file')" title="New File"></i>
                             <i class="fa-solid fa-folder-plus cursor-pointer hover:text-cyan-400 transition-colors" onclick="EditorEngine.promptCreate('folder')" title="New Folder"></i>
@@ -192,7 +174,7 @@
                         <div id="monaco-host-split" class="flex-1 w-full h-full hidden border-l border-slate-800/50"></div>
                     </div>
 
-                    <!-- Elite Status Bar -->
+                    <!-- Status bar -->
                     <div id="editor-statusbar" class="h-[22px] bg-cyan-950/80 backdrop-blur-md text-cyan-50 border-t border-cyan-900 flex items-center justify-between px-3 text-[11px] font-sans shrink-0 select-none shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.1)]">
                         <div class="flex items-center gap-3 h-full">
                             <div class="flex items-center gap-1 cursor-pointer hover:bg-white/10 px-1 rounded transition-colors" onclick="App.triggerCheckout()">
@@ -209,7 +191,7 @@
                         <div class="flex items-center gap-3 h-full">
                             <div class="cursor-pointer hover:bg-white/10 px-1 rounded flex items-center transition-colors font-mono" id="editor-status-cursor">Ln 1, Col 1</div>
                             <div class="cursor-pointer hover:bg-white/10 px-1 rounded flex items-center transition-colors">UTF-8</div>
-                            <div class="cursor-pointer hover:bg-white/10 px-1 rounded flex items-center transition-colors font-bold text-cyan-300" onclick="EditorEngine.editor.getAction('editor.action.formatDocument').run()" title="Format Code">Prettier</div>
+                            <div class="cursor-pointer hover:bg-white/10 px-1 rounded flex items-center transition-colors font-bold text-cyan-300" onclick="EditorEngine.editor.getAction('editor.action.formatDocument').run()" title="Format Code">Format</div>
                         </div>
                     </div>
                 </div>
@@ -353,7 +335,7 @@
                             <i class="fa-solid fa-code-pull-request text-purple-500 animate-pulse"></i> 
                             Pull Requests
                         </h2>
-                        <div class="text-[10px] text-slate-500 font-mono tracking-widest mt-1 opacity-80">ELITE PR ENGINE V3.0</div>
+                        <div class="text-[10px] text-slate-500 font-mono tracking-widest mt-1 opacity-80">Local pull requests</div>
                     </div>
                     <div class="flex items-center gap-4">
                         <div class="relative group">
@@ -415,7 +397,7 @@
                             <i class="fa-regular fa-circle-dot text-emerald-500 animate-pulse"></i> 
                             Issue Board
                         </h2>
-                        <div class="text-[10px] text-slate-500 font-mono tracking-widest mt-1 opacity-80">ELITE ISSUE MANAGEMENT SYSTEM V3.0</div>
+                        <div class="text-[10px] text-slate-500 font-mono tracking-widest mt-1 opacity-80">Local issues</div>
                     </div>
                     <div class="flex items-center gap-4">
                         <div class="relative group">
@@ -469,7 +451,7 @@
                             <label class="block text-xs font-bold text-slate-400 tracking-wider uppercase mb-2 flex justify-between">
                                 <span>Summary (Required)</span>
                                 <button onclick="App.generateAICommit()" id="modal-btn-ai-suggest" class="text-purple-400 hover:text-purple-300 flex items-center gap-1 transition-colors">
-                                    <i class="fa-solid fa-wand-magic-sparkles"></i> AI Auto-Fill
+                                    <i class="fa-solid fa-wand-magic-sparkles"></i> Suggest message
                                 </button>
                             </label>
                             <input type="text" id="commit-modal-summary" placeholder="e.g., Fix login button styling" class="w-full bg-slate-950 border border-slate-700 rounded px-3 py-2 text-sm text-slate-200 focus:outline-none focus:border-cyan-500 font-mono">
