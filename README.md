@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/GalHillel/Deep/actions/workflows/ci.yml"><img src="https://github.com/GalHillel/Deep/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://pypi.org/project/deep-vcs/"><img src="https://img.shields.io/pypi/v/deep-vcs.svg" alt="PyPI"></a>
+  <a href="https://github.com/GalHillel/Deep/releases/latest"><img src="https://img.shields.io/github/v/release/GalHillel/Deep" alt="Latest release"></a>
   <a href="https://github.com/GalHillel/Deep/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
 </p>
 
@@ -32,11 +32,12 @@ the machine.
 Python 3.9 or newer is the only requirement.
 
 ```console
-pipx install deep-vcs      # or: pip install deep-vcs
+pipx install https://github.com/GalHillel/Deep/releases/download/v0.9.0/deep_vcs-0.9.0-py3-none-any.whl
 deep version
 ```
 
-`deep-vcs` is the package, `deep` is the command. [More ways to install](https://github.com/GalHillel/Deep/blob/main/docs/INSTALL.md).
+`pip install` and `uv tool install` accept the same address. `deep-vcs` is the
+package, `deep` is the command. [More ways to install](https://github.com/GalHillel/Deep/blob/main/docs/INSTALL.md).
 
 ## Quick start
 

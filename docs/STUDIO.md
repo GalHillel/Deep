@@ -21,7 +21,7 @@ Good to know:
   it. See [SECURITY](../SECURITY.md).
 - It edits text files of up to 2 MB and keeps their line endings.
 - Completion, definitions and formatting for Python need
-  `pip install "deep-vcs[studio]"`.
+  the [`studio` extra](INSTALL.md#optional-python-support-in-deep-studio).
 
 ## How it is built
 
