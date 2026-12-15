@@ -2,412 +2,367 @@
 deep.storage.index
 ~~~~~~~~~~~~~~~~~~
 
-DeepIndex v1: Redesigned Staging Area for Deep.
-This index structure is optimized for independent operation, providing
-O(1) conflict detection via path hashing and nanosecond-precision timestamps.
+The staging area: which blob each path will have in the next commit, plus
+the file metadata that lets ``status`` skip files that have not changed.
+
+On-disk layout (big-endian)::
+
+    magic "DEEPIDX2" | version u8 | entry count u32 | SHA-256 of body
+    per entry: path length u16 | path | object id (32 bytes) | mtime_ns u64
+               | size u64 | path hash u64
+
+A SHA-1 ID fills 20 of the 32 ID bytes. Version 3 uses the next four for the
+entry's flags (executable, symlink, ...); an index without flags is still
+written as version 2, which early releases can read.
+
+A damaged index is never mistaken for an empty one, because committing an
+empty index would delete every file. It is moved aside and rebuilt from HEAD.
 """
 
 from __future__ import annotations
-import struct
-import logging
+
 import hashlib
-import time
-import os
-import errno
-import random
-import string
-import json
 import logging
+import os
+import struct
 import time
-import re
-import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional, Any, cast, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
-from deep.utils.utils import DeepError
-from deep.core.locks import _is_process_alive
+from deep.core.locks import IndexLock, _is_process_alive  # noqa: F401
+from deep.utils.utils import AtomicWriter, DeepError
 
-# ── DeepIndex Binary Format v2 ───────────────────────────────────────
-# Header (FIXED SIZE - 45 bytes):
-# [MAGIC: b"DEEPIDX2" (8B)]
-# [VERSION: uint8 (1B)]
-# [ENTRY_COUNT: uint32 (4B)]
-# [CHECKSUM: SHA256 of body (32B)]
-# ── Body (Variable) ──
-# For each entry:
-# [Path_Len: uint16 (2B)]
-# [Path: bytes (UTF-8)]
-# [Content_Hash: bytes (32B)]
-# [MTIME_NS: uint64 (8B)]
-# [Path_Hash: uint64 (8B)]
+logger = logging.getLogger("deep.storage.index")
 
 INDEX_MAGIC_V2 = b"DEEPIDX2"
 INDEX_VERSION_V2 = 2
-
-# Legacy Signatures
+INDEX_VERSION_V3 = 3
 INDEX_SIGNATURE_V1 = b"DPIX"
-INDEX_VERSION_V1 = 1
+
+FLAG_SKIP_WORKTREE = 0x01  #: excluded by sparse checkout
+FLAG_EXECUTABLE = 0x02
+FLAG_SYMLINK = 0x04
+FLAG_GITLINK = 0x08        #: submodule commit, carried along untouched
+FLAG_CONFLICT = 0x10       #: unresolved merge conflict
+
+_HEADER = struct.Struct(">8sBI32s")
+_ENTRY = struct.Struct(">32sQQQ")
+_U16 = struct.Struct(">H")
+
+_MODE_FLAGS = {"100755": FLAG_EXECUTABLE, "120000": FLAG_SYMLINK, "160000": FLAG_GITLINK}
+
 
 class CorruptIndexError(DeepError):
     """Raised when the index file is corrupted or invalid."""
-    pass
+
+
+def path_hash(path: str) -> int:
+    """First 64 bits of SHA-256 over the path."""
+    digest = hashlib.sha256(path.encode("utf-8", "surrogateescape")).digest()
+    return struct.unpack(">Q", digest[:8])[0]
+
+
+def mode_to_flags(mode: str) -> int:
+    return _MODE_FLAGS.get(mode, 0)
+
 
 @dataclass
 class DeepIndexEntry:
-    """Metadata for a single entry in DeepIndex v2."""
-    content_hash: str # SHA256 hex string (32 bytes binary)
-    mtime_ns: int    # Nanosecond timestamp
-    size: int        # uint64 (File size in bytes)
-    path_hash: int   # uint64
-    flags: int = 0   # Bit 0: skip-worktree, Bit 1: executable (Reserved for v2)
+    """Staged state of one path."""
+
+    content_hash: str
+    mtime_ns: int
+    size: int
+    path_hash: int
+    flags: int = 0
 
     @property
     def skip_worktree(self) -> bool:
-        return bool(self.flags & 0x01)
+        return bool(self.flags & FLAG_SKIP_WORKTREE)
 
     @property
     def is_executable(self) -> bool:
-        return bool(self.flags & 0x02)
+        return bool(self.flags & FLAG_EXECUTABLE)
+
+    @property
+    def conflicted(self) -> bool:
+        return bool(self.flags & FLAG_CONFLICT)
+
+    @property
+    def mode(self) -> str:
+        """File mode as used in tree objects."""
+        if self.flags & FLAG_GITLINK:
+            return "160000"
+        if self.flags & FLAG_SYMLINK:
+            return "120000"
+        return "100755" if self.flags & FLAG_EXECUTABLE else "100644"
+
+
+def make_entry(path: str, sha: str, mode: str = "100644",
+               st: Optional[os.stat_result] = None, extra_flags: int = 0) -> DeepIndexEntry:
+    """Build an entry; without ``st`` the file is re-hashed on next status."""
+    return DeepIndexEntry(
+        content_hash=sha,
+        mtime_ns=st.st_mtime_ns if st else 0,
+        size=st.st_size if st else 0,
+        path_hash=path_hash(path),
+        flags=mode_to_flags(mode) | extra_flags,
+    )
+
 
 @dataclass
 class DeepIndex:
-    """In-memory representation of DeepIndex v2."""
+    """In-memory index."""
+
     entries: Dict[str, DeepIndexEntry] = field(default_factory=dict)
     version: int = INDEX_VERSION_V2
+    #: mtime of the index file this was read from (see :meth:`is_racy`).
+    timestamp_ns: int = field(default=0, compare=False, repr=False)
+
+    def is_racy(self, entry: DeepIndexEntry) -> bool:
+        """True if equal stat data does not prove the file is unchanged.
+
+        A file edited in the same clock tick in which the index was written
+        keeps the recorded mtime, so such entries must be compared by content.
+        """
+        return entry.mtime_ns == 0 or (self.timestamp_ns > 0 and entry.mtime_ns >= self.timestamp_ns)
+
+    def conflicts(self) -> List[str]:
+        return sorted(p for p, e in self.entries.items() if e.conflicted)
 
     def to_binary(self) -> bytes:
-        """Serialize as DeepIndex v2 binary format."""
-        # 1. Build body
-        body_parts = []
-        # Sort by path for deterministic output
-        for path in sorted(self.entries.keys()):
+        version = INDEX_VERSION_V3 if any(e.flags for e in self.entries.values()) else INDEX_VERSION_V2
+        parts: List[bytes] = []
+        for path in sorted(self.entries):
             entry = self.entries[path]
-            path_bytes = path.encode("utf-8")
-            
-            # Entry: [Path_Len: H][Path: s][Content_Hash: 32s][MTIME_NS: Q][Size: Q][Path_Hash: Q]
-            path_bytes = path.encode("utf-8")
-            entry_header = struct.pack(">H", len(path_bytes))
-            entry_body = path_bytes
-            
-            # RULE: Pad 40-char SHA1 to 32 bytes ONLY for storage
-            c_hash_padded = entry.content_hash.ljust(64, '0')
-            
-            # RULE: Handle legacy string path_hashes (hex) gracefully during conversion
-            p_hash = entry.path_hash
-            if isinstance(p_hash, str):
-                try:
-                    p_hash = int(p_hash, 16)
-                except ValueError:
-                    # If it's a 40-char SHA string, truncate or re-hash
-                    p_hash = struct.unpack(">Q", hashlib.sha256(path_bytes).digest()[:8])[0]
-            
-            entry_body += struct.pack(">32sQQQ",
-                bytes.fromhex(c_hash_padded),
-                int(entry.mtime_ns or 0),
-                int(entry.size or 0),
-                int(p_hash or 0)
-            )
-            
-            body_parts.append(entry_header + entry_body)
-        
-        body = b"".join(body_parts)
-        
-        # 2. Compute SHA256 of body
-        checksum = hashlib.sha256(body).digest()
-        
-        # 3. Build Header: [MAGIC: 8s][VERSION: B][ENTRY_COUNT: I][CHECKSUM: 32s]
-        header = struct.pack(">8sBI32s", INDEX_MAGIC_V2, self.version, len(self.entries), checksum)
-        
-        return header + body
+            raw_path = path.encode("utf-8", "surrogateescape")
+            if len(raw_path) > 0xFFFF:
+                raise DeepError(f"Path too long for the index: {path[:80]}...")
+            object_id = bytes.fromhex(entry.content_hash)
+            if entry.flags:
+                if len(object_id) != 20:
+                    raise DeepError(f"Invalid object ID for {path}: {entry.content_hash}")
+                object_id += struct.pack(">I", entry.flags)
+            p_hash = entry.path_hash if isinstance(entry.path_hash, int) else path_hash(path)
+            parts.append(_U16.pack(len(raw_path)))
+            parts.append(raw_path)
+            parts.append(_ENTRY.pack(object_id, int(entry.mtime_ns or 0),
+                                     int(entry.size or 0), p_hash))
+        body = b"".join(parts)
+        return _HEADER.pack(INDEX_MAGIC_V2, version, len(self.entries),
+                            hashlib.sha256(body).digest()) + body
 
     @classmethod
     def from_binary(cls, data: bytes) -> "DeepIndex":
-        """Deserialize from binary with strict validation."""
+        """Deserialise with strict validation."""
         if not data:
             return cls()
-            
-        # 1. Validate MAGIC and detect legacy formats
-        magic = data[:8]
-        if magic != INDEX_MAGIC_V2:
-            if magic[:4] == INDEX_SIGNATURE_V1:
-                return cls._migrate_from_v1(data)
-            if magic[:4] == b"DEEP":
-                return cls._migrate_from_legacy(data)
-            raise CorruptIndexError(f"Invalid DeepIndex magic: {magic!r}")
-
-        # 2. Header parsing [MAGIC 8][VER 1][COUNT 4][CHECKSUM 32] = 45 bytes
-        if len(data) < 45:
+        if data[:8] != INDEX_MAGIC_V2:
+            try:
+                if data[:4] == INDEX_SIGNATURE_V1:
+                    return cls._from_v1(data)
+                if data[:4] == b"DEEP":
+                    return cls._from_legacy(data)
+            except (struct.error, UnicodeDecodeError) as e:
+                raise CorruptIndexError(f"Malformed legacy index: {e}") from e
+            raise CorruptIndexError(f"Invalid DeepIndex magic: {data[:8]!r}")
+        if len(data) < _HEADER.size:
             raise CorruptIndexError("Index file truncated (header too short)")
-            
-        _, version, count, expected_checksum = struct.unpack(">8sBI32s", data[:45])
-        
-        if version != INDEX_VERSION_V2:
+
+        _, version, count, checksum = _HEADER.unpack_from(data)
+        if version not in (INDEX_VERSION_V2, INDEX_VERSION_V3):
             raise CorruptIndexError(f"Unsupported DeepIndex version: {version}")
-            
-        body = data[45:]
-        
-        # 3. Validate checksum BEFORE parsing entries
-        actual_checksum = hashlib.sha256(body).digest()
-        if actual_checksum != expected_checksum:
+        if hashlib.sha256(memoryview(data)[_HEADER.size:]).digest() != checksum:
             raise CorruptIndexError("Index checksum mismatch (data corruption detected)")
-            
+
         entries: Dict[str, DeepIndexEntry] = {}
-        offset = 0
-        body_len = len(body)
-        
+        offset = _HEADER.size
         try:
             for _ in range(count):
-                if offset + 2 > body_len:
-                    raise CorruptIndexError("Malformed entry: missing path length")
-                
-                path_len = struct.unpack(">H", body[offset : offset + 2])[0]
+                (length,) = _U16.unpack_from(data, offset)
                 offset += 2
-                
-                if offset + path_len + 56 > body_len:
-                    raise CorruptIndexError("Malformed entry: body too short for entry data")
-                
-                path_bytes = body[offset : offset + path_len]
-                offset += path_len
-                
-                try:
-                    path = path_bytes.decode("utf-8")
-                except UnicodeDecodeError:
-                    raise CorruptIndexError(f"Invalid UTF-8 path at offset {offset - path_len}")
-                    
-                # [Content_Hash 32s][MTIME_NS Q][Size Q][Path_Hash Q] = 56 bytes
-                content_hash_bytes, mtime_ns, size, path_hash = struct.unpack(">32sQQQ", body[offset : offset + 56])
-                content_hash = content_hash_bytes.hex()
-                # RULE: Unpad immediately after reading (strip 24 trailing zeros from 64-char hex)
-                if content_hash.endswith('0' * 24):
-                    content_hash = content_hash[:40]
-                offset += 56
-                
-                entries[path] = DeepIndexEntry(
-                    content_hash=content_hash,
-                    mtime_ns=mtime_ns,
-                    size=size,
-                    path_hash=path_hash
-                )
+                path = data[offset:offset + length].decode("utf-8", "surrogateescape")
+                offset += length
+                object_id, mtime_ns, size, p_hash = _ENTRY.unpack_from(data, offset)
+                offset += _ENTRY.size
+                flags = 0
+                if version == INDEX_VERSION_V3 or object_id.endswith(b"\x00" * 12):
+                    flags = struct.unpack_from(">I", object_id, 20)[0]
+                    object_id = object_id[:20]
+                entries[path] = DeepIndexEntry(object_id.hex(), mtime_ns, size, p_hash, flags)
         except struct.error as e:
-            raise CorruptIndexError(f"Binary parsing error: {e}")
-            
-        if offset != body_len:
-            raise CorruptIndexError(f"Trailing data in index: {body_len - offset} extra bytes")
-            
+            raise CorruptIndexError(f"Malformed entry: {e}") from e
+        if offset != len(data):
+            raise CorruptIndexError(f"Trailing data in index: {len(data) - offset} extra bytes")
         return cls(entries=entries, version=version)
 
     @classmethod
-    def _migrate_from_v1(cls, data: bytes) -> "DeepIndex":
-        """Migrate from DPIX v1 format."""
-        logging.getLogger("Deep").info("Migrating DeepIndex v1 to v2")
-        # [DPIX][VER 4B][COUNT 4B][FLAGS 4B] = 16B
-        version, count, _ = struct.unpack(">III", data[4:16])
+    def _from_v1(cls, data: bytes) -> "DeepIndex":
+        """``DPIX``: path hash 20s, mtime Q, size Q, id 20s, flags I, length H, path."""
+        _, count, _ = struct.unpack_from(">III", data, 4)
         entries: Dict[str, DeepIndexEntry] = {}
         offset = 16
         for _ in range(count):
-            # v1: [Path_Hash: SHA1 (20B)][MTIME_NS: Q][Size: Q][Content_Hash: SHA1 (20B)][Flags: I][Path_Len: H][Path]
-            # We map SHA1 to SHA256 by hashing the path and content if possible, but for migration 
-            # we just accept the 20-byte hash padded or reused if we must. 
-            # Actually, it's better to just re-calculate or accept that v2 expects 32 bytes.
-            # Since we can't easily upgrade SHA1 to SHA256 without the original data, 
-            # we might need to mark these as 'stale' or just pad them for now.
-            # But the user wants a ROBUST system. Migration should ideally re-hash if files exist,
-            # but DeepIndex is just a staging area.
-            
-            # v1 structure:
-            # 20 (p_hash) + 8 (mtime) + 8 (size) + 20 (c_hash) + 4 (flags) + 2 (p_len) = 62 bytes fixed
-            p_hash_bin = data[offset : offset + 20]
-            mtime_ns, size = struct.unpack(">QQ", data[offset + 20 : offset + 36])
-            c_hash_bin = data[offset + 36 : offset + 56]
-            flags, path_len = struct.unpack(">IH", data[offset + 56 : offset + 62])
-            path = data[offset + 62 : offset + 62 + path_len].decode("utf-8")
-            offset += 62 + path_len
-            
-            # RULE: Store 40-char SHA1 in memory.
-            c_hash_v2 = c_hash_bin.hex()
-            # path_hash v2 is uint64. v1 path_hash was SHA1 hex. 
-            # We'll just re-calculate path_hash v2 correctly from path.
-            p_hash_v2 = struct.unpack(">Q", hashlib.sha256(path.encode("utf-8")).digest()[:8])[0]
-            
-            entries[path] = DeepIndexEntry(
-                content_hash=c_hash_v2,
-                mtime_ns=mtime_ns,
-                size=size,
-                path_hash=p_hash_v2,
-                flags=flags
-            )
+            _, mtime_ns, size, sha, flags, length = struct.unpack_from(">20sQQ20sIH", data, offset)
+            offset += 62
+            path = data[offset:offset + length].decode("utf-8")
+            offset += length
+            entries[path] = DeepIndexEntry(sha.hex(), mtime_ns, size, path_hash(path), flags & 0x03)
         return cls(entries=entries)
 
     @classmethod
-    def _migrate_from_legacy(cls, data: bytes) -> "DeepIndex":
-        """Handle migration from the legacy 'DEEP' format."""
-        logging.getLogger("Deep").info("Migrating legacy DEEP index to v2")
-        count = struct.unpack(">I", data[8:12])[0]
-        entries = {}
+    def _from_legacy(cls, data: bytes) -> "DeepIndex":
+        """``DEEP``: length H, id 20s, size Q, mtime d, flags B, path."""
+        (count,) = struct.unpack_from(">I", data, 8)
+        entries: Dict[str, DeepIndexEntry] = {}
         offset = 12
         for _ in range(count):
-            path_len, sha, size, mtime, flags = struct.unpack_from(">H20sQdB", data, offset)
+            length, sha, size, mtime, flags = struct.unpack_from(">H20sQdB", data, offset)
             offset += 39
-            path = data[offset : offset + path_len].decode("utf-8")
-            offset += path_len
-            
-            # RULE: Store 40-char SHA1 in memory.
-            c_hash_v2 = sha.hex()
-            p_hash_v2 = struct.unpack(">Q", hashlib.sha256(path.encode("utf-8")).digest()[:8])[0]
-            
-            # Convert float mtime to int nsec
-            mtime_ns = int(mtime * 1e9)
-            
-            entries[path] = DeepIndexEntry(
-                content_hash=c_hash_v2,
-                mtime_ns=mtime_ns,
-                size=int(size),
-                path_hash=p_hash_v2,
-                flags=flags
-            )
+            path = data[offset:offset + length].decode("utf-8")
+            offset += length
+            entries[path] = DeepIndexEntry(sha.hex(), int(mtime * 1e9), size, path_hash(path), flags & 0x03)
         return cls(entries=entries)
 
-# ── Public APIs (Independent of Deep naming) ──────────────────────────
 
-# ── Hardened Locking ──────────────────────────────────────────────────
+# ── File access ──────────────────────────────────────────────────────
 
 def _get_journal_path(dg_dir: Path) -> Path:
-    """Legacy helper for tests."""
+    """Write-intent marker of early releases; removed when found."""
     return dg_dir / "index.journal"
 
-def _is_process_alive(pid: int) -> bool:
-    """Check if a process with the given PID is still alive (cross-platform)."""
-    if pid <= 0: return False
-    import sys
-    if sys.platform == "win32":
-        import ctypes
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
-        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if handle:
-            exit_code = ctypes.c_ulong()
-            ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-            ctypes.windll.kernel32.CloseHandle(handle)
-            return exit_code.value == STILL_ACTIVE
-        return False
-    else:
-        try:
-            os.kill(pid, 0)
-            return True
-        except (OSError, ProcessLookupError):
-            return False
-from deep.core.locks import IndexLock
 
-def read_index(dg_dir: Path) -> DeepIndex:
-    """Read index with NO read lock and ultra-robust retry for Windows swap races."""
-    path = dg_dir / "index"
-    journal_path = dg_dir / "index.journal"
-    lock_path = dg_dir / "index.lock"
-    
-    # 1. Simple Stale Journal & Backup Cleanup/Recovery
-    # We check for backups even if a lock might exist, because IndexLock will 
-    # handle stale lock identification and trigger recovery.
-    backups = list(dg_dir.glob("index.backup_tx_*"))
-    if journal_path.exists() or backups:
-        try:
-            # Re-use IndexLock for safe recovery. 
-            # It will check if the lock is stale and trigger recovery if so.
-            with IndexLock(dg_dir, timeout=0.05):
-                if journal_path.exists():
-                    try: journal_path.unlink()
-                    except OSError: pass
-        except (TimeoutError, OSError):
-             pass
-
-    # 2. Ultra-Robust Read with Retry (Handles Windows os.replace swap window)
-    data = None
-    # 100 retries @ 10ms = 1 second. Sufficient for even the slowest Windows swaps.
-    for i in range(100):
+def _read_file(path: Path) -> Tuple[Optional[bytes], int]:
+    """Contents and mtime of the index, retrying Windows sharing violations."""
+    deadline = time.monotonic() + 2.0
+    missing = 0
+    while True:
         try:
             with open(path, "rb") as f:
-                data = f.read()
-            break
-        except (FileNotFoundError, PermissionError, OSError):
-            if i < 99:
-                time.sleep(0.01)
-                continue
-            # After 1 second, if it's missing, it's genuinely missing or broken
-            if not path.exists(): return DeepIndex()
-            raise
+                return f.read(), os.fstat(f.fileno()).st_mtime_ns
+        except FileNotFoundError:
+            missing += 1
+            if missing >= 3:
+                return None, 0
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+        time.sleep(0.005)
 
+
+def _rebuild_from_head(dg_dir: Path) -> DeepIndex:
+    """An index equal to HEAD; every file is compared by content afterwards."""
+    from deep.core.refs import resolve_head
+    from deep.core.worktree import flatten_tree
+    from deep.storage.objects import Commit, read_object
+
+    head = resolve_head(dg_dir) if (dg_dir / "HEAD").exists() else None
+    if not head:
+        return DeepIndex()
+    commit = read_object(dg_dir / "objects", head)
+    if not isinstance(commit, Commit):
+        return DeepIndex()
+    files = flatten_tree(dg_dir / "objects", commit.tree_sha)
+    return DeepIndex(entries={p: make_entry(p, sha, mode) for p, (mode, sha) in files.items()})
+
+
+def read_index(dg_dir: Path) -> DeepIndex:
+    """Read the index without taking a lock (writers replace it atomically).
+
+    Raises nothing for a missing index. A corrupt one is moved to
+    ``index.corrupt.<time>`` and rebuilt from HEAD: staged changes then show
+    up as unstaged ones, and no file content is lost.
+    """
+    path = dg_dir / "index"
+    journal = _get_journal_path(dg_dir)
+    if journal.exists() or any(dg_dir.glob("index.backup_tx_*")):
+        # Taking the lock triggers recovery if its last owner died.
+        try:
+            with IndexLock(dg_dir, timeout=0.05):
+                if journal.exists():
+                    journal.unlink()
+        except (TimeoutError, OSError):
+            pass
+
+    data, mtime_ns = _read_file(path)
     if data is None:
         return DeepIndex()
-
     try:
         index = DeepIndex.from_binary(data)
-        
-        # Backward Compatibility
-        if data[:8] != INDEX_MAGIC_V2:
-            write_index(dg_dir, index)
-            
-        return index
     except CorruptIndexError as e:
-        timestamp = int(time.time())
-        corrupt_path = path.with_name(f"index.corrupt.{timestamp}")
-        logging.getLogger("Deep").error(f"Index corruption detected: {e}. Moving to {corrupt_path}")
+        # Rebuild before moving: if HEAD is unreadable too, nothing changes.
+        index = _rebuild_from_head(dg_dir)
+        saved = path.with_name(f"index.corrupt.{int(time.time())}")
+        logger.error("Index corruption detected: %s. Moved to %s and rebuilt from HEAD.", e, saved.name)
         try:
-            os.rename(path, corrupt_path)
+            os.replace(path, saved)
         except OSError:
             pass
-        return DeepIndex()
-    except Exception as e:
-        logging.getLogger("Deep").critical(f"UNRECOVERABLE ERROR reading index: {e}")
-        raise
+        if index.entries:
+            write_index(dg_dir, index)
+        return index
+    index.timestamp_ns = mtime_ns
+    if data[:8] != INDEX_MAGIC_V2:
+        write_index(dg_dir, index)
+    return index
+
 
 def write_index(dg_dir: Path, index: DeepIndex) -> None:
-    """Write the index atomically with strict ACID properties."""
-    path = dg_dir / "index"
+    """Write the index atomically under the index lock."""
     with IndexLock(dg_dir):
-        _write_index_core(dg_dir, index, path)
-def _write_index_core(dg_dir: Path, index: DeepIndex, path: Path):
-    """Atomic write core using AtomicWriter utility."""
-    from deep.utils.utils import AtomicWriter
-    with AtomicWriter(path) as f:
-        f.write(index.to_binary())
-
-def read_index_no_lock(dg_dir: Path) -> DeepIndex:
-    """Read the index (lock-free due to atomic rename)."""
-    return read_index(dg_dir)
-
-def write_index_no_lock(dg_dir: Path, index: DeepIndex) -> None:
-    """Write the index (lock-free write - caller must ensure locking)."""
-    _write_index_core(dg_dir, index, dg_dir / "index")
-
-def add_to_index(dg_dir: Path, rel_path: str, sha: str, size: int, mtime_ns: int):
-    add_multiple_to_index(dg_dir, [(rel_path, sha, size, mtime_ns)])
-
-def add_multiple_to_index(dg_dir: Path, entries: List[Tuple[str, str, int, int]]):
-    # Lock index for atomicity
-    with IndexLock(dg_dir):
-        index = read_index_no_lock(dg_dir)
-        for rel_path, sha, size, mtime_ns in entries:
-            # Use SHA256 for path_hash (take first 8 bytes for uint64)
-            p_hash_full = hashlib.sha256(rel_path.encode("utf-8")).digest()
-            path_hash = struct.unpack(">Q", p_hash_full[:8])[0]
-            
-            # RULE: Store 40-char SHA1 in memory. No padding here.
-            index.entries[rel_path] = DeepIndexEntry(
-                content_hash=sha,
-                mtime_ns=mtime_ns,
-                size=size,
-                path_hash=path_hash
-            )
         write_index_no_lock(dg_dir, index)
 
-def remove_from_index(dg_dir: Path, rel_path: str):
+
+def write_index_no_lock(dg_dir: Path, index: DeepIndex) -> None:
+    """Write the index; the caller holds the index lock."""
+    if index.timestamp_ns:
+        # Rewriting moves the index timestamp forward, which would make racy
+        # entries look settled. Clear their mtime so they stay suspect.
+        for entry in index.entries.values():
+            if entry.mtime_ns and index.is_racy(entry):
+                entry.mtime_ns = 0
+        index.timestamp_ns = 0
+    with AtomicWriter(dg_dir / "index") as f:
+        f.write(index.to_binary())
+
+
+read_index_no_lock = read_index
+
+
+def add_to_index(dg_dir: Path, rel_path: str, sha: str, size: int, mtime_ns: int, flags: int = 0) -> None:
+    add_multiple_to_index(dg_dir, [(rel_path, sha, size, mtime_ns, flags)])
+
+
+def add_multiple_to_index(dg_dir: Path, entries: List[tuple]) -> None:
+    """Stage ``(path, sha, size, mtime_ns[, flags])`` tuples."""
+    with IndexLock(dg_dir):
+        index = read_index(dg_dir)
+        for rel_path, sha, size, mtime_ns, *rest in entries:
+            _drop_shadowed(index, rel_path)
+            index.entries[rel_path] = DeepIndexEntry(
+                sha, mtime_ns, size, path_hash(rel_path), rest[0] if rest else 0)
+        write_index_no_lock(dg_dir, index)
+
+
+def _drop_shadowed(index: DeepIndex, path: str) -> None:
+    """A path cannot be both a file and a directory: the new one wins."""
+    parts = path.split("/")
+    for i in range(1, len(parts)):
+        index.entries.pop("/".join(parts[:i]), None)
+    if path not in index.entries:
+        prefix = path + "/"
+        for other in [p for p in index.entries if p.startswith(prefix)]:
+            del index.entries[other]
+
+
+def remove_from_index(dg_dir: Path, rel_path: str) -> None:
     remove_multiple_from_index(dg_dir, [rel_path])
 
-def remove_multiple_from_index(dg_dir: Path, rel_paths: List[str]):
-    # Lock index for atomicity
+
+def remove_multiple_from_index(dg_dir: Path, rel_paths: List[str]) -> None:
     with IndexLock(dg_dir):
-        index = read_index_no_lock(dg_dir)
+        index = read_index(dg_dir)
         for p in rel_paths:
-            if p in index.entries:
-                del index.entries[p]
+            index.entries.pop(p, None)
         write_index_no_lock(dg_dir, index)

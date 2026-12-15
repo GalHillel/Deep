@@ -14,7 +14,6 @@ This is the standard OFS_DELTA / REF_DELTA undelta format.
 
 from __future__ import annotations
 
-import struct
 from typing import Tuple
 
 
@@ -124,6 +123,8 @@ def apply_delta(base: bytes, delta: bytes) -> bytes:
                     f"size={copy_size}, base_len={len(base)}"
                 )
 
+            if len(out) + copy_size > target_size:
+                raise ValueError("Delta produces more data than it declares")
             out.extend(base[copy_offset:copy_offset + copy_size])
 
         elif cmd > 0:
@@ -214,7 +215,8 @@ def create_delta(source: bytes, target: bytes) -> bytes:
                 _emit_inserts(delta, target, insert_start, t_idx)
 
             # Emit COPY
-            _emit_copy(delta, best_offset, best_length)
+            for done in range(0, best_length, 0xFFFF):
+                _emit_copy(delta, best_offset + done, min(0xFFFF, best_length - done))
             t_idx += best_length
             insert_start = t_idx
         else:

@@ -7,15 +7,13 @@ PRs are stored as JSON files in .deep/prs/<id>.json
 
 from __future__ import annotations
 
-import os
 import json
 import time
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Dict, List, Optional, Any
+from deep.utils.utils import AtomicWriter
 
-
-# Remove custom asdict_deep as dataclasses.asdict handles nested dataclasses correctly.
 
 @dataclass
 class PRReply:
@@ -57,6 +55,27 @@ class PullRequest:
     def unresolved_count(self) -> int:
         return len([t for t in self.threads if not t.resolved])
 
+    def reviews_with(self, status: str) -> List[str]:
+        return [author for author, review in self.reviews.items() if review["status"] == status]
+
+    def approvals(self) -> List[str]:
+        """Who approved. Requested reviewers count; others only if none of them did."""
+        everyone = self.reviews_with("approved")
+        requested = {name.lower() for name in self.requested_reviewers}
+        return [name for name in everyone if name.lower() in requested] or everyone
+
+    def merge_blockers(self) -> List[str]:
+        """Why the review rules do not allow merging yet; empty when they do."""
+        blockers = []
+        objections = self.reviews_with("changes_requested")
+        if objections:
+            blockers.append(f"Changes requested by: {', '.join(objections)}")
+        if len(self.approvals()) < self.approvals_required:
+            blockers.append(f"Approvals: {len(self.approvals())}/{self.approvals_required}")
+        if self.unresolved_count:
+            blockers.append(f"{self.unresolved_count} unresolved threads")
+        return blockers
+
 class PRManager:
     """Manages Pull Requests for a repository."""
 
@@ -69,8 +88,8 @@ class PRManager:
         existing = list(self.prs_dir.glob("*.json"))
         if not existing:
             return 1
-        ids = [int(p.stem) for p in existing]
-        return max(ids) + 1
+        ids = [int(p.stem) for p in existing if p.stem.isdigit()]
+        return max(ids, default=0) + 1
 
     def create_pr(self, title: str, author: str, head: str, base: str, body: str = "", 
                   linked_issue: Optional[int] = None, commits: List[str] = None,
@@ -115,14 +134,14 @@ class PRManager:
 
     def save_pr(self, pr: PullRequest):
         path = self.prs_dir / f"{pr.id}.json"
-        with open(path, "w") as f:
-            json.dump(asdict(pr), f, indent=2)
+        with AtomicWriter(path, mode="w") as f:
+            f.write(json.dumps(asdict(pr), indent=2, ensure_ascii=False))
 
     def get_pr(self, pr_id: int) -> Optional[PullRequest]:
         path = self.prs_dir / f"{pr_id}.json"
         if not path.exists():
             return None
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
             # Reconstruct threads
             threads_data = data.pop("threads", [])
@@ -188,58 +207,61 @@ class PRManager:
         return sorted(prs, key=lambda x: x.id)
 
     def merge_pr(self, pr_id: int) -> PullRequest:
-        """Perform a local merge of head into base."""
+        """Merge the head branch into the base branch with a merge commit.
+
+        If the base branch is checked out, the working directory follows, and
+        must therefore be clean. Conflicts change nothing: they have to be
+        resolved with ``deep merge`` first.
+        """
+        from deep.commands.merge_cmd import create_merge_commit
+        from deep.core.merge import find_lca, merge_commits
+        from deep.core.refs import get_branch, get_current_branch, update_branch_cas
+        from deep.core.repository import switch_to_commit
+        from deep.core.status import compute_status
+        from deep.storage.index import read_index_no_lock
+        from deep.storage.transaction import TransactionManager
+
         pr = self.get_pr(pr_id)
         if not pr:
             raise ValueError(f"PR #{pr_id} not found")
         if pr.status != "open":
             raise ValueError(f"PR #{pr_id} is already {pr.status}")
+        repo_root, objects_dir = self.dg_dir.parent, self.dg_dir / "objects"
 
-        from deep.core.refs import resolve_revision, update_branch, get_branch
-        from deep.core.merge import recursive_merge
-        
-        head_sha = resolve_revision(self.dg_dir, pr.head)
-        base_sha = resolve_revision(self.dg_dir, pr.base)
-        
-        if not head_sha or not base_sha:
-            raise ValueError("Could not resolve branches to commits")
-            
-        # Recursive merge
-        objects_dir = self.dg_dir / "objects"
-        merged_tree, conflicts = recursive_merge(objects_dir, base_sha, head_sha)
-        
-        if conflicts:
-            raise ValueError(f"Merge conflicts in: {', '.join(conflicts)}")
-            
-        # Create merge commit
-        from deep.storage.objects import Commit
-        merge_commit = Commit(
-            tree_sha=merged_tree,
-            parent_shas=[base_sha, head_sha],
-            author=pr.author, # Use PR author as committer for simplicity? 
-            message=f"Merge PR #{pr.id}: {pr.title}",
-            timestamp=int(time.time())
-        )
-        merge_sha = merge_commit.write(objects_dir)
-        
-        # Update base branch
-        update_branch(self.dg_dir, pr.base, merge_sha)
-        
+        with TransactionManager(self.dg_dir) as tx:
+            head, base = get_branch(self.dg_dir, pr.head), get_branch(self.dg_dir, pr.base)
+            if not head or not base:
+                raise ValueError(f"Branch '{pr.base if head else pr.head}' does not exist")
+            if find_lca(objects_dir, base, head) != head:  # otherwise it is merged already
+                result = merge_commits(objects_dir, base, head)
+                if result.conflicts:
+                    raise ValueError(f"Merge conflicts in: {', '.join(c.path for c in result.conflicts)}")
+                checked_out = get_current_branch(self.dg_dir) == pr.base
+                if checked_out and compute_status(repo_root, index=read_index_no_lock(self.dg_dir)).is_dirty:
+                    raise ValueError(f"'{pr.base}' is checked out and has uncommitted changes")
+                message = f"Merge PR #{pr.id}: {pr.title}"
+                merged = create_merge_commit(repo_root, result, [base, head], message)
+                if checked_out:
+                    switch_to_commit(repo_root, tx, "merge", merged, details=message)
+                else:
+                    tx.begin("merge", details=message, target_object_id=merged,
+                             branch_ref=f"refs/heads/{pr.base}", previous_commit_sha=base)
+                    update_branch_cas(self.dg_dir, pr.base, expected_sha=base, new_sha=merged)
+                    tx.commit()
+        return self.mark_merged(pr)
+
+    def mark_merged(self, pr: PullRequest) -> PullRequest:
+        """Record a finished merge and close the linked issue."""
         pr.status = "merged"
-        pr.merged_at = time.strftime("%Y-%m-%d %H:%M:%S")
-        pr.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        pr.merged_at = pr.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
         self.save_pr(pr)
-
-        # Auto-close linked issue
         if pr.linked_issue:
-            import deep.core.issue as issue_core
-            im = issue_core.IssueManager(self.dg_dir)
-            try:
-                im.close_issue(pr.linked_issue)
-                im.add_event(pr.linked_issue, "system", "PR_MERGED", f"Automatically closed by merging PR #{pr.id}")
-            except Exception as e:
-                print(f"Warning: Failed to auto-close issue #{pr.linked_issue}: {e}")
-
+            from deep.core.issue import IssueManager
+            issues = IssueManager(self.dg_dir)
+            if issues.get_issue(pr.linked_issue):
+                issues.close_issue(pr.linked_issue)
+                issues.add_event(pr.linked_issue, "system", "PR_MERGED",
+                                 f"Automatically closed by merging PR #{pr.id}", pr=pr.id)
         return pr
 
     def close_pr(self, pr_id: int) -> PullRequest:
@@ -259,6 +281,7 @@ class PRManager:
         pr.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
         self.save_pr(pr)
         return pr
+
     def add_thread(self, pr_id: int, author: str, text: str) -> PRThread:
         pr = self.get_pr(pr_id)
         if not pr: raise ValueError(f"PR #{pr_id} not found")

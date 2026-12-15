@@ -11,17 +11,22 @@ Hierarchy:
 
 from __future__ import annotations
 
-import json
 import configparser
+import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from deep.core.constants import DEEP_DIR # type: ignore
 
 
+def _new_parser() -> configparser.ConfigParser:
+    """Values are taken literally: ``%`` is common in URLs."""
+    return configparser.ConfigParser(interpolation=None, strict=False)
+
+
 class Config:
     def __init__(self, repo_root: Optional[Path] = None) -> None:
-        self.parser = configparser.ConfigParser()
+        self.parser = _new_parser()
         
         # Determine paths
         self.global_path = Path.home() / ".deepconfig"
@@ -49,7 +54,7 @@ class Config:
         if self.local_path and self.local_path.exists():
             paths_to_read.append(self.local_path)
             
-        self.parser.read(paths_to_read)
+        self.parser.read(paths_to_read, encoding="utf-8")
 
     def get(self, key: str, default: Optional[str] = None) -> Optional[str]:
         """Get a configuration value, e.g. 'user.name'.
@@ -81,8 +86,8 @@ class Config:
         if not self.local_path or not self.local_path.exists():
             return
             
-        parser = configparser.ConfigParser()
-        parser.read(self.local_path)
+        parser = _new_parser()
+        parser.read(self.local_path, encoding="utf-8")
         if parser.has_section(section):
             parser.remove_section(section)
             
@@ -97,12 +102,14 @@ class Config:
     def set_global(self, key: str, value: str) -> None:
         """Set a configuration value in the global config."""
         self._set_in_file(self.global_path, key, value)
+        if os.name != "nt":
+            os.chmod(self.global_path, 0o600)  # it may hold a token
         self.reload()
 
     def _set_in_file(self, config_file: Path, key: str, value: str) -> None:
-        parser = configparser.ConfigParser()
+        parser = _new_parser()
         if config_file.exists():
-            parser.read(config_file)
+            parser.read(config_file, encoding="utf-8")
             
         if "." in key:
             # Handle remote.origin.url -> section 'remote.origin', option 'url'
@@ -153,6 +160,9 @@ def is_partial_clone(dg_dir: Path) -> bool:
     return config.get("core.promisor") is not None or config.get("promisor") is not None
 
 def get_promisor_remote(dg_dir: Path) -> Optional[str]:
-    """Get the URL of the promisor remote if configured."""
-    config = Config(dg_dir.parent)
+    """URL of the remote that has the objects a partial clone left out."""
+    config = Config(dg_dir.parent if dg_dir.name == DEEP_DIR else dg_dir)
+    for section in config.parser.sections():
+        if section.startswith("remote.") and config.parser.get(section, "promisor", fallback="") == "true":
+            return config.parser.get(section, "url", fallback=None)
     return config.get("core.promisor") or config.get("promisor")

@@ -2,551 +2,507 @@
 deep.core.refs
 ~~~~~~~~~~~~~~
 
-Reference management: HEAD, branches, and tags.
+References: HEAD, branches, remote-tracking branches and tags, plus the
+revision syntax (``main~2``, ``HEAD^2``, ``origin/main``, short IDs).
 
-This module provides atomic operations for reading and writing references,
-resolving symbolic refs (like HEAD), and traversing the commit DAG.
-All mutations are protected by secondary lockfiles to ensure concurrency
-safety during high-frequency operations.
+A reference is a small text file below ``.deep/refs``. Every update takes the
+lock file of that reference and replaces the file atomically.
 """
 
 from __future__ import annotations
 
 import re
-from collections import deque
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
-from filelock import FileLock
+from deep.core.locks import BaseLock
+from deep.utils.utils import AtomicWriter, DeepError
 
-from deep.utils.utils import AtomicWriter
+_INVALID_REF_CHARS = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+_PSEUDO_REFS = ("ORIG_HEAD", "MERGE_HEAD", "FETCH_HEAD", "REBASE_HEAD")
 
-# Pattern for invalid ref name characters (control chars, backslash, etc.)
-_INVALID_REF_CHARS = re.compile(r'[\x00-\x1f~^:?*\[\]\\\\]')
+
+class AmbiguousRevisionError(DeepError):
+    """A short object ID matches more than one object."""
 
 
-def _validate_ref_name(name: str) -> None:
-    """Validate that a branch or tag name is safe.
-
-    Rejects names containing path traversal patterns, control characters,
-    or other dangerous sequences that could escape the refs directory.
+def validate_ref_name(name: str) -> None:
+    """Apply Git's reference name rules, which also rule out path traversal.
 
     Raises:
-        ValueError: If the name is invalid.
+        ValueError: If the name is not a valid branch or tag name.
     """
     if not name:
         raise ValueError("Reference name cannot be empty")
-    if '..' in name:
-        raise ValueError(f"Reference name cannot contain '..': {name!r}")
-    if name.startswith('/'):
-        raise ValueError(f"Reference name cannot start with '/': {name!r}")
-    if name.endswith('/'):
-        raise ValueError(f"Reference name cannot end with '/': {name!r}")
-    if name.endswith('.lock'):
-        raise ValueError(f"Reference name cannot end with '.lock': {name!r}")
-    if _INVALID_REF_CHARS.search(name):
-        raise ValueError(f"Reference name contains invalid characters: {name!r}")
+    problem = None
+    if ".." in name:
+        problem = "cannot contain '..'"
+    elif name.startswith("/"):
+        problem = "cannot start with '/'"
+    elif name.endswith("/"):
+        problem = "cannot end with '/'"
+    elif "//" in name:
+        problem = "cannot contain '//'"
+    elif name.startswith("-"):
+        problem = "cannot start with '-'"
+    elif _INVALID_REF_CHARS.search(name) or "@{" in name or name == "@":
+        problem = "contains invalid characters"
+    elif name.endswith("."):
+        problem = "cannot end with '.'"
+    elif any(part.startswith(".") for part in name.split("/")):
+        problem = "cannot have a component starting with '.'"
+    elif any(part.endswith(".lock") for part in name.split("/")):
+        problem = "cannot end with '.lock'"
+    if problem:
+        raise ValueError(f"Reference name {problem}: {name!r}")
 
 
 def is_valid_sha(s: Any) -> bool:
-    """Check if s is a valid SHA-1 hex string (7-40 hex chars)."""
-    if not isinstance(s, str):
+    """Whether ``s`` looks like a full or abbreviated object ID."""
+    return isinstance(s, str) and bool(re.fullmatch(r"[0-9a-f]{7,64}", s.lower()))
+
+
+# ── Files ────────────────────────────────────────────────────────────
+
+def _read_ref(path: Path) -> Optional[str]:
+    try:
+        return path.read_text(encoding="utf-8").strip() or None
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return None
+    except PermissionError:
+        if path.is_dir():
+            return None
+        raise
+
+
+def _lock(path: Path) -> BaseLock:
+    return BaseLock(path.with_name(path.name + ".lock"), timeout=10.0)
+
+
+def _write_ref(dg_dir: Path, path: Path, value: str) -> None:
+    """Replace a reference file; the caller holds its lock."""
+    root = dg_dir / "refs"
+    for parent in path.parents:
+        if parent == root:
+            break
+        if parent.is_file():
+            raise DeepError(f"cannot create '{path.relative_to(root).as_posix()}': "
+                            f"'{parent.relative_to(root).as_posix()}' exists")
+    if path.is_dir():
+        _remove_empty_dirs(path)
+        if path.is_dir():
+            raise DeepError(f"cannot create '{path.relative_to(root).as_posix()}': "
+                            "references below that name exist")
+    with AtomicWriter(path, mode="w") as f:
+        f.write(value + "\n")
+
+
+def _remove_empty_dirs(path: Path) -> None:
+    for child in path.iterdir():
+        if child.is_dir():
+            _remove_empty_dirs(child)
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+
+
+def _delete_ref(dg_dir: Path, path: Path) -> bool:
+    """Delete a reference and the directories it leaves empty."""
+    if not path.is_file():
         return False
-    return bool(re.fullmatch(r"[0-9a-f]{7,64}", s.lower()))
+    with _lock(path):
+        if not path.is_file():
+            return False
+        path.unlink()
+    parent = path.parent
+    while parent.parent != dg_dir / "refs" and parent != dg_dir / "refs":
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+    return True
 
 
-# ── HEAD helpers ─────────────────────────────────────────────────────
+def _list_refs(root: Path) -> List[str]:
+    if not root.is_dir():
+        return []
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*")
+                  if p.is_file() and not p.name.endswith(".lock") and not p.name.startswith("."))
+
+
+# ── HEAD ─────────────────────────────────────────────────────────────
 
 def read_head(dg_dir: Path) -> str:
-    """Read the current raw value of the HEAD reference.
-
-    The return value is typically a symbolic reference (e.g., 'ref: refs/heads/main')
-    or a raw 40-character SHA-1 hash if the repository is in a detached HEAD state.
-    """
+    """Raw HEAD value: ``ref: refs/heads/<branch>`` or a commit ID."""
     return (dg_dir / "HEAD").read_text(encoding="utf-8").strip()
 
 
 def head_is_symbolic(dg_dir: Path) -> bool:
-    """Return ``True`` if HEAD is a symbolic ref, ``False`` if detached."""
     return read_head(dg_dir).startswith("ref:")
 
 
 def get_current_branch(dg_dir: Path) -> Optional[str]:
-    """Return the name of the current branch, or ``None`` if HEAD is detached."""
+    """Name of the current branch, or ``None`` if HEAD is detached."""
     raw = read_head(dg_dir)
-    if raw.startswith("ref:"):
-        # "ref: refs/heads/main" → "main"
-        # "ref: refs/heads/feature/new" → "feature/new"
-        ref_path = raw.split("ref:", 1)[1].strip()
-        prefix = "refs/heads/"
-        if ref_path.startswith(prefix):
-            return ref_path[len(prefix):]
-        return ref_path.rsplit("/", 1)[-1]
-    return None
+    if not raw.startswith("ref:"):
+        return None
+    ref = raw[4:].strip()
+    return ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref.rsplit("/", 1)[-1]
 
 
 def resolve_head(dg_dir: Path) -> Optional[str]:
-    """Resolve HEAD to a commit SHA-1 hex digest."""
+    """Commit ID of HEAD, or ``None`` before the first commit."""
     raw = read_head(dg_dir)
     if raw.startswith("ref:"):
-        ref_path = raw.split("ref:", 1)[1].strip()
-        ref_file = dg_dir / ref_path
-        if not ref_file.exists():
-            return None
-        return ref_file.read_text(encoding="utf-8").strip()
-    return raw
-
-
-def resolve_revision(dg_dir: Path, revision: str) -> Optional[str]:
-    """Resolve a revision string (branch, tag, sha, HEAD~n) to a SHA-1.
-
-    Args:
-        dg_dir:   Path to .deep
-        revision: Revision string (e.g. "main", "v1.0", "abc1234", "HEAD~2")
-
-    Returns:
-        40-char SHA-1 hex digest, or None if not found.
-    """
-    if not revision:
-        return None
-
-    # Handle HEAD~n and HEAD^
-    if revision.startswith("HEAD~") or revision == "HEAD^":
-        if revision == "HEAD^":
-            n = 1
-        else:
-            try:
-                n = int(revision[5:])
-            except ValueError:
-                n = 0
-        from deep.storage.objects import Commit, read_object
-        current = resolve_head(dg_dir)
-        for _ in range(n):
-            if not current: return None
-            try:
-                obj = read_object(dg_dir / "objects", current)
-                if isinstance(obj, Commit) and obj.parent_shas:
-                    current = obj.parent_shas[0]
-                else:
-                    return None
-            except Exception:
-                return None
-        return current
-
-    if revision == "HEAD":
-        return resolve_head(dg_dir)
-
-    # Try branch
-    sha = get_branch(dg_dir, revision)
-    if sha: return sha
-
-    # Try tag
-    sha = get_tag(dg_dir, revision)
-    if sha: return sha
-
-    # Try full/short SHA
-    if len(revision) >= 4:
-        # Check if it's a valid hex
-        try:
-            int(revision, 16)
-            # If 40 chars, assume it's a SHA
-            if len(revision) == 40: return revision
-            # Short SHA lookup
-            objs_dir = dg_dir / "objects"
-            bucket_name = revision[:2]
-            bucket_dir = objs_dir / bucket_name
-            
-            if bucket_dir.is_dir():
-                for p in bucket_dir.rglob("*"):
-                    if p.is_file() and not p.name.endswith(".lock"):
-                        rel = p.relative_to(objs_dir)
-                        sha_candidate = "".join(rel.parts)
-                        if sha_candidate.startswith(revision):
-                            return sha_candidate
-            else:
-                pass
-        except ValueError:
-            pass
-
-    return None
+        return _read_ref(dg_dir / raw[4:].strip())
+    return raw or None
 
 
 def update_head_no_lock(dg_dir: Path, value: str) -> None:
-    """Update HEAD without acquiring a lock. 
-    Caller MUST hold the repository lock.
-    """
-    with AtomicWriter(dg_dir / "HEAD", mode="w") as aw:
-        aw.write(value + "\n")
+    """Update HEAD; the caller holds the repository lock."""
+    with AtomicWriter(dg_dir / "HEAD", mode="w") as f:
+        f.write(value + "\n")
 
 
 def update_head(dg_dir: Path, value: str) -> None:
-    """Atomically update HEAD.
-
-    Args:
-        value: Either ``ref: refs/heads/<branch>`` for a symbolic ref, or a
-               bare SHA-1 hex digest to detach HEAD.
-    """
-    lock = FileLock(str(dg_dir / "HEAD.lock"))
-    with lock:
+    """Set HEAD to ``ref: refs/heads/<branch>`` or to a commit ID (detached)."""
+    with _lock(dg_dir / "HEAD"):
         update_head_no_lock(dg_dir, value)
 
 
 def write_head(dg_dir: Path, ref: str) -> None:
-    """Implement write_head for compatibility with commands.
-    If ref is a valid branch name, writes a symbolic ref.
-    Otherwise, writes the SHA directly.
+    """Set HEAD to a branch name or a full commit ID."""
+    update_head(dg_dir, ref.lower() if _FULL_SHA.fullmatch(ref.lower()) else f"ref: refs/heads/{ref}")
+
+
+# ── Revisions ────────────────────────────────────────────────────────
+
+def resolve_revision(dg_dir: Path, revision: str) -> Optional[str]:
+    """Resolve a revision to an object ID, or ``None`` if there is no match.
+
+    Accepts ``HEAD`` (or ``@``), branches, tags, ``<remote>/<branch>``, full
+    ``refs/...`` names and object IDs of at least 4 characters, each followed
+    by any number of ``~n`` (n-th first-parent ancestor), ``^n`` (n-th
+    parent) and ``^{commit}`` / ``^{tree}`` suffixes.
+
+    Raises:
+        AmbiguousRevisionError: A short ID matches several objects.
     """
-    # Simple check if it's a 40-char SHA
-    if len(ref) == 40 and all(c in "0123456789abcdef" for c in ref.lower()):
-        update_head(dg_dir, ref)
-    else:
-        update_head(dg_dir, f"ref: refs/heads/{ref}")
+    if not revision:
+        return None
+    match = re.fullmatch(r"(.*?)((?:~\d*|\^\d*|\^\{\w*\})*)", revision)
+    if not match or not match.group(1):
+        return None
+    base, suffix = match.groups()
+    sha = _resolve_base(dg_dir, base)
+    for op in re.findall(r"~\d*|\^\{\w*\}|\^\d*", suffix):
+        if sha is None:
+            return None
+        sha = _apply_suffix(dg_dir, sha, op)
+    return sha
 
 
+def _resolve_base(dg_dir: Path, name: str) -> Optional[str]:
+    if name in ("HEAD", "@"):
+        return resolve_head(dg_dir)
+    if name in _PSEUDO_REFS:
+        content = _read_ref(dg_dir / name)
+        return content.split()[0] if content else None
+    if _FULL_SHA.fullmatch(name.lower()):
+        return name.lower()
+    try:
+        validate_ref_name(name)
+    except ValueError:
+        return None
+    if name.startswith("refs/"):
+        return _read_ref(dg_dir / name)
+    for root in ("heads", "tags", "remotes"):
+        sha = _read_ref(dg_dir / "refs" / root / name)
+        if sha and not sha.startswith("ref:"):
+            return sha
+    if re.fullmatch(r"[0-9a-fA-F]{4,39}", name):
+        from deep.storage.odb import find_by_prefix
+        found = find_by_prefix(dg_dir / "objects", name.lower())
+        if len(found) > 1:
+            found = _only_commits(dg_dir, found) or found
+        if len(found) > 1:
+            raise AmbiguousRevisionError(
+                f"short ID '{name}' is ambiguous: " + ", ".join(s[:12] for s in sorted(found)[:5]))
+        return found[0] if found else None
+    return None
 
-# ── Branch helpers ───────────────────────────────────────────────────
+
+def _only_commits(dg_dir: Path, shas: List[str]) -> List[str]:
+    from deep.storage import odb
+    return [s for s in shas if odb.read_raw(dg_dir / "objects", s)[0] == "commit"]
+
+
+def _apply_suffix(dg_dir: Path, sha: str, op: str) -> Optional[str]:
+    from deep.storage.objects import Commit, Tag, read_object
+    objects_dir = dg_dir / "objects"
+
+    def peel(start: str):
+        obj = read_object(objects_dir, start)
+        while isinstance(obj, Tag):
+            start = obj.target_sha
+            obj = read_object(objects_dir, start)
+        return start, obj
+
+    try:
+        sha, obj = peel(sha)
+        if op.startswith("^{"):
+            if op in ("^{}", "^{object}"):
+                return sha
+            if op == "^{tree}":
+                return obj.tree_sha if isinstance(obj, Commit) else (sha if obj.OBJ_TYPE == "tree" else None)
+            return sha if op == f"^{{{obj.OBJ_TYPE}}}" else None
+        n = int(op[1:]) if len(op) > 1 else 1
+        if op[0] == "^":
+            if n == 0:
+                return sha
+            return obj.parent_shas[n - 1] if isinstance(obj, Commit) and n <= len(obj.parent_shas) else None
+        for _ in range(n):
+            if not isinstance(obj, Commit) or not obj.parent_shas:
+                return None
+            sha, obj = peel(obj.parent_shas[0])
+        return sha
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def resolve_commit(dg_dir: Path, revision: str) -> str:
+    """Resolve a revision to a commit ID, following annotated tags.
+
+    Raises:
+        DeepError: If nothing matches or the object is not a commit.
+    """
+    sha = resolve_revision(dg_dir, revision)
+    if sha is None:
+        raise DeepError(f"'{revision}' does not match any commit, branch or tag")
+    commit = _apply_suffix(dg_dir, sha, "^{commit}")
+    if commit is None:
+        raise DeepError(f"'{revision}' does not name a commit in this repository")
+    return commit
+
+
+# ── Branches ─────────────────────────────────────────────────────────
 
 def _branch_path(dg_dir: Path, name: str) -> Path:
     return dg_dir / "refs" / "heads" / name
 
 
+def list_branches(dg_dir: Path) -> List[str]:
+    """Sorted branch names, including nested ones such as ``feature/new``."""
+    return _list_refs(dg_dir / "refs" / "heads")
+
+
+get_all_branches = list_branches
+
+
+def get_branch(dg_dir: Path, name: Optional[str]) -> Optional[str]:
+    """Commit ID a branch points to, or ``None`` if it does not exist."""
+    if not name:
+        return None
+    try:
+        validate_ref_name(name)
+    except ValueError:
+        return None
+    sha = _read_ref(_branch_path(dg_dir, name))
+    return sha if is_valid_sha(sha) else None
+
+
+def update_branch_no_lock(dg_dir: Path, name: str, commit_sha: str) -> None:
+    """Update a branch; the caller holds the branch lock."""
+    if not name:
+        return  # detached HEAD
+    validate_ref_name(name)
+    _write_ref(dg_dir, _branch_path(dg_dir, name), commit_sha)
+
+
+def update_branch(dg_dir: Path, name: str, commit_sha: str) -> None:
+    """Create a branch or move it to ``commit_sha``."""
+    validate_ref_name(name)
+    with _lock(_branch_path(dg_dir, name)):
+        update_branch_no_lock(dg_dir, name, commit_sha)
+
+
+class StaleRefError(Exception):
+    """A branch no longer points where :func:`update_branch_cas` expected."""
+
+    def __init__(self, name: str, expected: Optional[str], actual: Optional[str]):
+        super().__init__(f"ref {name!r} expected {expected!r} but observed {actual!r}")
+        self.name = name
+        self.expected = expected
+        self.actual = actual
+
+
+def update_branch_cas(dg_dir: Path, name: str, *, expected_sha: Optional[str], new_sha: str) -> None:
+    """Move a branch only if it still points to ``expected_sha``.
+
+    The check runs under the branch lock, so of two pushes based on the same
+    old value exactly one succeeds. ``None`` means the branch must not exist.
+
+    Raises:
+        StaleRefError: The branch has moved meanwhile.
+    """
+    validate_ref_name(name)
+    with _lock(_branch_path(dg_dir, name)):
+        actual = get_branch(dg_dir, name)
+        if expected_sha != actual:
+            raise StaleRefError(name=name, expected=expected_sha, actual=actual)
+        update_branch_no_lock(dg_dir, name, new_sha)
+
+
+def delete_branch(dg_dir: Path, name: str) -> None:
+    """Delete a branch.
+
+    Raises:
+        ValueError: The name is invalid or the branch is checked out.
+        FileNotFoundError: The branch does not exist.
+    """
+    validate_ref_name(name)
+    if get_current_branch(dg_dir) == name:
+        raise ValueError(f"Cannot delete the currently checked-out branch {name!r}")
+    if not _delete_ref(dg_dir, _branch_path(dg_dir, name)):
+        raise FileNotFoundError(f"Branch {name!r} does not exist")
+
+
+# ── Remote-tracking branches ─────────────────────────────────────────
+
 def _remote_ref_path(dg_dir: Path, remote: str, branch: str) -> Path:
-    # Sanitize remote name for filesystem safety (especially Windows)
-    # Replace characters that are invalid in Windows filenames (like :)
-    # and characters that could cause path traversal or confusion (like / or \)
-    safe_remote = remote.replace(":", "_").replace("/", "_").replace("\\", "_")
+    validate_ref_name(branch)
+    safe_remote = re.sub(r"[:/\\]", "_", remote)
+    if safe_remote in ("", ".", ".."):
+        raise ValueError(f"Invalid remote name: {remote!r}")
     return dg_dir / "refs" / "remotes" / safe_remote / branch
 
 
 def get_remote_ref(dg_dir: Path, remote: str, branch: str) -> Optional[str]:
-    """Return the SHA of a remote tracking branch."""
-    rp = _remote_ref_path(dg_dir, remote, branch)
-    if not rp.exists():
-        return None
-    return rp.read_text(encoding="utf-8").strip()
+    """Last known commit of a branch on a remote."""
+    return _read_ref(_remote_ref_path(dg_dir, remote, branch))
 
 
 def update_remote_ref(dg_dir: Path, remote: str, branch: str, commit_sha: str) -> None:
-    """Atomically update a remote tracking branch ref."""
-    rp = _remote_ref_path(dg_dir, remote, branch)
-    rp.parent.mkdir(parents=True, exist_ok=True)
-    lock = FileLock(str(rp) + ".lock")
-    with lock:
-        with AtomicWriter(rp, mode="w") as aw:
-            aw.write(commit_sha + "\n")
+    path = _remote_ref_path(dg_dir, remote, branch)
+    with _lock(path):
+        _write_ref(dg_dir, path, commit_sha)
 
 
-def find_merge_base(dg_dir: Path, sha1: str, sha2: str) -> Optional[str]:
-    """Find the common ancestor of two commits (naive first-parent walk)."""
-    h1 = log_history(dg_dir, sha1)
-    h2 = log_history(dg_dir, sha2)
-    s2 = set(h2)
-    for s in h1:
-        if s in s2:
-            return s
-    return None
+def delete_remote_ref(dg_dir: Path, remote: str, branch: str) -> bool:
+    return _delete_ref(dg_dir, _remote_ref_path(dg_dir, remote, branch))
 
 
-def is_ancestor(objects_dir: Path, ancestor_sha: Optional[str], tip_sha: str) -> bool:
-    """Return True if ancestor_sha is reachable from tip_sha."""
-    if not ancestor_sha:
-        return True  # Empty history is an ancestor of everything
-    if ancestor_sha == tip_sha:
-        return True
-
-    from deep.storage.objects import Commit, read_object
-    queue = deque([tip_sha])
-    visited = {tip_sha}
-
-    while queue:
-        current = queue.popleft()
-        try:
-            obj = read_object(objects_dir, current)
-            if not isinstance(obj, Commit):
-                continue
-            for p in obj.parent_shas:
-                if p == ancestor_sha:
-                    return True
-                if p not in visited:
-                    visited.add(p)
-                    queue.append(p)
-        except Exception:
-            continue
-    return False
-
-
-def list_branches(dg_dir: Path) -> list[str]:
-    """Return a sorted list of branch names (supports nested branches like feature/new)."""
-    heads_dir = dg_dir / "refs" / "heads"
-    if not heads_dir.exists():
-        return []
-    return sorted(
-        p.relative_to(heads_dir).as_posix()
-        for p in heads_dir.rglob("*")
-        if p.is_file() and not p.name.endswith(".lock") and not p.name.startswith(".")
-    )
-
-
-def list_remote_branches(dg_dir: Path) -> dict[str, list[str]]:
-    """Return a mapping of remote name to a sorted list of branch names."""
-    remotes_dir = dg_dir / "refs" / "remotes"
-    if not remotes_dir.exists():
+def list_remote_branches(dg_dir: Path) -> Dict[str, List[str]]:
+    """Branch names by remote."""
+    root = dg_dir / "refs" / "remotes"
+    if not root.is_dir():
         return {}
-        
-    results: dict[str, list[str]] = {}
-    for remote_path in remotes_dir.iterdir():
-        if not remote_path.is_dir():
-            continue
-        
-        remote_name = remote_path.name
-        branches = sorted(
-            p.relative_to(remote_path).as_posix()
-            for p in remote_path.rglob("*")
-            if p.is_file() and not p.name.endswith(".lock") and not p.name.startswith(".")
-        )
-        if branches:
-            results[remote_name] = branches
-            
-    return results
+    found = {p.name: _list_refs(p) for p in sorted(root.iterdir()) if p.is_dir()}
+    return {remote: branches for remote, branches in found.items() if branches}
 
 
-def get_all_branches(dg_dir: Path) -> list[str]:
-    """Helper for PR system to get all local branches."""
-    return list_branches(dg_dir)
-
-
-def get_branch(dg_dir: Path, name: str | None) -> Optional[str]:
-    """Return the commit SHA a branch points to, or ``None`` if it doesn't exist or is invalid."""
-    if name is None:
-        return None
-    bp = _branch_path(dg_dir, name)
-    if not bp.exists():
-        return None
-    content = bp.read_text(encoding="utf-8").strip()
-    if not is_valid_sha(content):
-        return None
-    return content
-
-
-def update_branch_no_lock(dg_dir: Path, name: str, commit_sha: str) -> None:
-    """Update a branch ref without acquiring a lock.
-    Caller MUST hold the branch lock.
-    """
-    if not name:
-        # Detached HEAD, nothing to update here
-        return
-    _validate_ref_name(name)
-    bp = _branch_path(dg_dir, name)
-    with AtomicWriter(bp, mode="w") as aw:
-        aw.write(commit_sha + "\n")
-
-
-def update_branch(dg_dir: Path, name: str, commit_sha: str) -> None:
-    """Atomically create or update a branch ref.
-
-    Args:
-        dg_dir:     Path to ``.deep``.
-        name:       Branch name (e.g. ``"main"``).
-        commit_sha: 40-character SHA-1 hex digest of the tip commit.
-    """
-    _validate_ref_name(name)
-    bp = _branch_path(dg_dir, name)
-    lock = FileLock(str(bp) + ".lock")
-    with lock:
-        update_branch_no_lock(dg_dir, name, commit_sha)
-
-
-def delete_branch(dg_dir: Path, name: str) -> None:
-    """Delete a branch ref.
-
-    Raises:
-        FileNotFoundError: If the branch does not exist.
-        ValueError: If trying to delete the current branch.
-    """
-    current = get_current_branch(dg_dir)
-    if current == name:
-        raise ValueError(f"Cannot delete the currently checked-out branch {name!r}")
-    bp = _branch_path(dg_dir, name)
-    lock = FileLock(str(bp) + ".lock")
-    with lock:
-        if not bp.exists():
-            raise FileNotFoundError(f"Branch {name!r} does not exist")
-        bp.unlink()
-
-
-# ── Tag helpers ──────────────────────────────────────────────────────
+# ── Tags ─────────────────────────────────────────────────────────────
 
 def _tag_path(dg_dir: Path, name: str) -> Path:
     return dg_dir / "refs" / "tags" / name
 
 
-def list_tags(dg_dir: Path) -> list[str]:
-    """Return a sorted list of tag names."""
-    tags_dir = dg_dir / "refs" / "tags"
-    if not tags_dir.exists():
-        return []
-    return sorted(p.name for p in tags_dir.iterdir() if p.is_file() and not p.name.endswith(".lock"))
+def list_tags(dg_dir: Path) -> List[str]:
+    return _list_refs(dg_dir / "refs" / "tags")
 
 
-def get_tag(dg_dir: Path, name: str | None) -> Optional[str]:
-    """Return the object SHA a tag points to, or ``None`` if it doesn't exist."""
-    if name is None:
+def get_tag(dg_dir: Path, name: Optional[str]) -> Optional[str]:
+    """Object a tag points to: a commit, or a tag object if annotated."""
+    if not name:
         return None
-    tp = dg_dir / "refs" / "tags" / name
-    if not tp.exists():
+    try:
+        validate_ref_name(name)
+    except ValueError:
         return None
-    return tp.read_text(encoding="utf-8").strip()
+    return _read_ref(_tag_path(dg_dir, name))
 
 
 def create_tag(dg_dir: Path, name: str, sha: str) -> None:
-    """Atomically create a tag ref.
+    """Create a tag.
 
-    Args:
-        dg_dir: Path to ``.deep``.
-        name:   Tag name (e.g. ``"v1.0"``).
-        sha:    40-character SHA-1 hex digest of the target commit or tag object.
-    
     Raises:
-        FileExistsError: If the tag already exists.
-        ValueError: If the tag name is invalid.
+        FileExistsError: The tag exists; tags never move silently.
+        ValueError: The name is invalid.
     """
-    _validate_ref_name(name)
-    tp = _tag_path(dg_dir, name)
-    if tp.exists():
-        raise FileExistsError(f"Tag '{name}' already exists")
-        
-    lock = FileLock(str(tp) + ".lock")
-    with lock:
-        with AtomicWriter(tp, mode="w") as aw:
-            aw.write(sha + "\n")
+    validate_ref_name(name)
+    path = _tag_path(dg_dir, name)
+    with _lock(path):
+        if path.is_file():
+            raise FileExistsError(f"Tag '{name}' already exists")
+        _write_ref(dg_dir, path, sha)
 
 
 def delete_tag(dg_dir: Path, name: str) -> None:
-    """Delete a tag ref.
-
-    Args:
-        dg_dir: Path to ``.deep``.
-        name:   Tag name to delete.
-
-    Raises:
-        FileNotFoundError: If the tag does not exist.
-    """
-    tp = _tag_path(dg_dir, name)
-    if not tp.exists():
+    """Delete a tag. Raises ``FileNotFoundError`` if it does not exist."""
+    validate_ref_name(name)
+    if not _delete_ref(dg_dir, _tag_path(dg_dir, name)):
         raise FileNotFoundError(f"Tag '{name}' not found")
-        
-    lock = FileLock(str(tp) + ".lock")
-    with lock:
-        tp.unlink()
 
 
-# ── DAG traversal ───────────────────────────────────────────────────
+def all_ref_shas(dg_dir: Path) -> Dict[str, str]:
+    """Every reference with the object it points to, by full name."""
+    refs = {f"refs/{name}": _read_ref(dg_dir / "refs" / name) for name in _list_refs(dg_dir / "refs")}
+    return {name: sha for name, sha in refs.items() if sha and _FULL_SHA.fullmatch(sha)}
 
-def log_history(
-    dg_dir: Path,
-    start_sha: Optional[str] = None,
-    max_count: Optional[int] = None,
-) -> list[str]:
-    """Walk the commit DAG backwards from *start_sha* (default: HEAD).
 
-    Returns a list of commit SHA-1 hex digests.
-    By default, it follows all parents (merges) in a de-duplicated traversal.
+# ── History ──────────────────────────────────────────────────────────
 
-    Args:
-        dg_dir:    Path to ``.deep``.
-        start_sha: Starting commit SHA (default: resolved HEAD).
-        max_count: Stop after this many commits.
+def find_merge_base(dg_dir: Path, sha1: str, sha2: str) -> Optional[str]:
+    """Best common ancestor of two commits, or ``None`` if unrelated."""
+    from deep.core.dag import CommitDag
+    bases = CommitDag(dg_dir).merge_bases(sha1, sha2)
+    return bases[0] if bases else None
 
-    Returns:
-        Ordered list of commit SHA hex strings.
-    """
-    from deep.storage.objects import Commit, read_object  # avoid circular imports
 
-    if start_sha is None:
-        start_sha = resolve_head(dg_dir)
-    if start_sha is None:
+def is_ancestor(objects_dir: Path, ancestor_sha: Optional[str], tip_sha: str) -> bool:
+    """Whether ``ancestor_sha`` is reachable from ``tip_sha``."""
+    if not ancestor_sha:
+        return True  # an empty history precedes everything
+    from deep.core.dag import CommitDag
+    return CommitDag(objects_dir.parent).is_ancestor(ancestor_sha, tip_sha)
+
+
+def log_history(dg_dir: Path, start_sha: Optional[str] = None,
+                max_count: Optional[int] = None) -> List[str]:
+    """Commits reachable from ``start_sha`` (default HEAD), newest first."""
+    from itertools import islice
+    from deep.core.dag import CommitDag
+    start_sha = start_sha or resolve_head(dg_dir)
+    if not start_sha:
         return []
-
-    objects_dir = dg_dir / "objects"
-    result: list[str] = []
-    
-    # Breadth-first traversal with de-duplication
-    queue = deque([start_sha])
-    visited = {start_sha}
-
-    while queue:
-        if max_count is not None and len(result) >= max_count:
-            break
-            
-        current = queue.popleft()
-        result.append(current)
-        
-        try:
-            obj = read_object(objects_dir, current)
-            if isinstance(obj, Commit):
-                for p in obj.parent_shas:
-                    if p and p not in visited:
-                        visited.add(p)
-                        queue.append(p)
-        except Exception:
-            # Handle broken objects gracefully in log
-            continue
-
-    return result
+    return list(islice(CommitDag(dg_dir).walk([start_sha]), max_count))
 
 
-def get_commit_decorations(dg_dir: Path) -> dict[str, list[str]]:
-    """Return a mapping of commit SHA to a list of decoration strings.
-    E.g. { 'abcdef...': ['HEAD -> main', 'feature-x'] }
-    """
-    decorations: dict[str, list[str]] = {}
-    
-    current_branch = get_current_branch(dg_dir)
-    head_sha = resolve_head(dg_dir)
-
-    for branch_name in list_branches(dg_dir):
-        sha = get_branch(dg_dir, branch_name)
-        if not sha:
-            continue
-        
-        lbl = branch_name
-        if branch_name == current_branch:
-            lbl = f"HEAD -> {branch_name}"
-            
-        decorations.setdefault(sha, []).append(lbl)
-
-    # Note: A tag could point to a Tag object, not directly the commit.
-    # In a full deep, log resolves the tag object back to the commit.
-    # We will just map the tag SHA for now; if it's an annotated tag, 
-    # the decoration naturally belongs to the tag object or we must dereference it.
-    # Let's dereference it here via read_object.
-    from deep.storage.objects import Tag, read_object
-    objects_dir = dg_dir / "objects"
-    for tag_name in list_tags(dg_dir):
-        sha = get_tag(dg_dir, tag_name)
-        if not sha:
-            continue
-        
-        # Dereference if it's an annotated tag
-        try:
-            obj = read_object(objects_dir, sha)
-            if isinstance(obj, Tag):
-                target_sha = obj.target_sha
-            else:
-                target_sha = sha
-            decorations.setdefault(target_sha, []).append(f"tag: {tag_name}")
-        except (FileNotFoundError, ValueError):
-            # Ignore broken tags
-            pass
-
-    # Detached HEAD coverage
-    if not current_branch and head_sha:
-        if head_sha not in decorations or not any("HEAD" in d for d in decorations[head_sha]):
-            decorations.setdefault(head_sha, []).insert(0, "HEAD")
-
-    # Sort each list to have HEAD and branches first (optional, but good for display)
-    for sh, decs in decorations.items():
-        # Ensure anything with HEAD comes first
-        decs.sort(key=lambda x: (not x.startswith("HEAD"), x))
-
+def get_commit_decorations(dg_dir: Path) -> Dict[str, List[str]]:
+    """Labels for ``log``: ``{commit: ['HEAD -> main', 'tag: v1']}``."""
+    decorations: Dict[str, List[str]] = {}
+    current = get_current_branch(dg_dir)
+    for name in list_branches(dg_dir):
+        sha = get_branch(dg_dir, name)
+        if sha:
+            decorations.setdefault(sha, []).append(f"HEAD -> {name}" if name == current else name)
+    for remote, branches in list_remote_branches(dg_dir).items():
+        for branch in branches:
+            sha = _read_ref(dg_dir / "refs" / "remotes" / remote / branch)
+            if is_valid_sha(sha):
+                decorations.setdefault(sha, []).append(f"{remote}/{branch}")
+    for name in list_tags(dg_dir):
+        sha = get_tag(dg_dir, name)
+        target = _apply_suffix(dg_dir, sha, "^{}") if sha else None
+        if target:
+            decorations.setdefault(target, []).append(f"tag: {name}")
+    if not current:
+        head = resolve_head(dg_dir)
+        if head:
+            decorations.setdefault(head, []).insert(0, "HEAD")
+    for labels in decorations.values():
+        labels.sort(key=lambda label: not label.startswith("HEAD"))
     return decorations

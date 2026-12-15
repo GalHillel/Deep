@@ -1,21 +1,34 @@
 """
-deep.core.txlog
-~~~~~~~~~~~~~~~~~~~
-Write-ahead transaction log for crash recovery.
+deep.storage.txlog
+~~~~~~~~~~~~~~~~~~
 
-GOD MODE: WAL entries can be cryptographically signed for integrity verification.
+Write-ahead log of repository operations (``.deep/txlog``, one JSON record
+per line).
+
+A ``BEGIN`` record says what an operation is about to change. ``COMMIT`` or
+``ROLLBACK`` closes it. A transaction without either was interrupted, and
+:meth:`TransactionLog.recover` finishes or undoes it. The log also serves
+``deep rollback`` and keeps recently replaced commits safe from ``gc``.
 """
 
 from __future__ import annotations
 
 import json
-import os
-import struct
 import time
 import uuid
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Optional, Any, cast
+from typing import Optional
+
+from deep.utils.utils import AtomicWriter, DeepError
+
+MAX_LOG_BYTES = 1024 * 1024
+KEEP_RECORDS = 1000
+
+#: Operations that also rewrite tracked files.
+CHANGES_WORKTREE = frozenset({"checkout", "reset-hard", "merge", "merge-ff", "merge-3way",
+                              "rebase", "pull", "rollback"})
+RECOVERABLE = CHANGES_WORKTREE | {"commit", "reset-soft", "reset-mixed"}
 
 
 @dataclass
@@ -28,14 +41,15 @@ class TxRecord:
     target_object_id: str = ""
     branch_ref: str = ""
     previous_commit_sha: str = ""
-    signature: str = ""  # GOD MODE: HMAC signature of the record
-    signing_key_id: str = ""  # GOD MODE: Key ID used for signing
+    signature: str = ""       # HMAC of the record, if signing was requested
+    signing_key_id: str = ""
+    head_value: str = ""      # new raw HEAD, for checkouts
 
 
 class TransactionLog:
     """Write-ahead log at .deep/txlog.
 
-    GOD MODE: Supports signed WAL entries for tamper detection during recovery.
+    Supports signed WAL entries for tamper detection during recovery.
     """
 
     def __init__(self, dg_dir: Path):
@@ -44,13 +58,13 @@ class TransactionLog:
 
     def begin(self, operation: str, details: str = "", target_object_id: str = "",
               branch_ref: str = "", previous_commit_sha: str = "",
-              signing_key_id: Optional[str] = None) -> str:
+              signing_key_id: Optional[str] = None, head_value: str = "",
+              tx_id: str = "") -> str:
         """Start a new transaction, return tx_id.
 
         If signing_key_id is provided, the WAL entry is signed.
         """
-        # Unique TxID: operation + timestamp_ms + 8-char UUID suffix
-        tx_id = f"{operation}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}" # type: ignore
+        tx_id = tx_id or self.new_id(operation)
         record = TxRecord(
             tx_id=tx_id,
             operation=operation,
@@ -60,6 +74,7 @@ class TransactionLog:
             target_object_id=target_object_id,
             branch_ref=branch_ref,
             previous_commit_sha=previous_commit_sha,
+            head_value=head_value,
         )
 
         if signing_key_id:
@@ -67,6 +82,11 @@ class TransactionLog:
 
         self._write(record)
         return tx_id
+
+    @staticmethod
+    def new_id(operation: str) -> str:
+        """A unique transaction ID."""
+        return f"{operation}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
 
     def commit(self, tx_id: str):
         """Mark a transaction as committed."""
@@ -77,68 +97,18 @@ class TransactionLog:
             timestamp=time.time()
         ))
 
-    def rollback(self, tx_id: Optional[str] = None, reason: str = ""):
-        """Mark a transaction as rolled back.
-        
-        If tx_id is not provided, attempting to rollback the last successful commit.
-        """
-        if tx_id:
-            self._write(TxRecord(
-                tx_id=tx_id, 
-                operation="", 
-                status="ROLLBACK", 
-                timestamp=time.time(), 
-                details=reason
-            ))
-        else:
-            # Revert the last committed transaction intentionally
-            records = self.read_all()
-            last_commit_record = None
-            last_begin_record = None
-            
-            for r in reversed(records):
-                if r.status == "COMMIT":
-                    last_commit_record = r
-                    break
-                    
-            if not last_commit_record:
-                print("No committed transactions found to rollback.")
-                return False
-            
-            # Explicitly cast to Any for subsequent comparisons
-            lcr_any = cast(Any, last_commit_record)
-            for r in reversed(records):
-                r_any = cast(Any, r)
-                if r_any.tx_id == lcr_any.tx_id and r_any.status == "BEGIN":
-                    last_begin_record = r
-                    break
-                    
-            if last_begin_record:
-                lbr_any = cast(Any, last_begin_record)
-                if lbr_any.branch_ref:
-                    from deep.core.refs import update_branch, update_head, resolve_head # type: ignore
-                    # Restore the previous commit
-                    if lbr_any.previous_commit_sha:
-                        update_branch(self.log_path.parent, lbr_any.branch_ref, lbr_any.previous_commit_sha)
-                    
-                    # Append a new rollback record for the system
-                    self._write(TxRecord(
-                        tx_id=lbr_any.tx_id, 
-                        operation="manual_rollback", 
-                        status="ROLLBACK", 
-                        timestamp=time.time(), 
-                        details=reason
-                    ))
-                    return True
-            return False
+    def rollback(self, tx_id: str, reason: str = ""):
+        """Mark a transaction as rolled back."""
+        self._write(TxRecord(tx_id=tx_id, operation="", status="ROLLBACK",
+                             timestamp=time.time(), details=reason))
 
     def _sign_record(self, record: TxRecord, key_id: str) -> TxRecord:
         """Sign a WAL record using the specified key."""
         try:
-            from deep.core.security import KeyManager, CommitSigner # type: ignore
+            from deep.core.security import KeyManager, CommitSigner
             km = KeyManager(self.dg_dir)
             signer = CommitSigner(km)
-            data = json.dumps(asdict(cast(Any, record)), sort_keys=True).encode("utf-8") # type: ignore
+            data = json.dumps(asdict(record), sort_keys=True).encode("utf-8")
             sig_hex, used_key_id = signer.sign(data, key_id)
             record.signature = sig_hex
             record.signing_key_id = used_key_id
@@ -146,52 +116,74 @@ class TransactionLog:
             pass  # Signing is optional; failure doesn't block operation
         return record
 
+    def _lock(self):
+        from deep.core.locks import BaseLock
+        return BaseLock(self.log_path.with_suffix(".lock"), timeout=10.0)
+
     def _write(self, record: TxRecord):
-        # Use the thread-safe AtomicWriter (which uses locks for appends).
-        from deep.utils.utils import AtomicWriter # type: ignore
-        with AtomicWriter(self.log_path, mode="a") as aw:
-            aw.write(json.dumps(asdict(cast(Any, record))) + "\n") # type: ignore
+        """Append one record durably, dropping old history when it grows."""
+        with self._lock():
+            try:
+                too_big = record.status != "BEGIN" and self.log_path.stat().st_size > MAX_LOG_BYTES
+            except OSError:
+                too_big = False
+            torn = self._ends_mid_line()
+            with AtomicWriter(self.log_path, mode="a") as f:
+                f.write(("\n" if torn else "") + json.dumps(asdict(record)) + "\n")
+            if too_big:
+                self._compact()
+
+    def _ends_mid_line(self) -> bool:
+        """Whether a crash cut off the last record."""
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(-1, 2)
+                return f.read(1) != b"\n"
+        except OSError:
+            return False  # missing or empty
+
+    def _compact(self):
+        """Keep the newest records and every unfinished transaction."""
+        records = self._parse()
+        keep = {r.tx_id for r in records[-KEEP_RECORDS:]}
+        keep |= {r.tx_id for r in self._incomplete(records)}
+        with AtomicWriter(self.log_path, mode="w") as f:
+            for r in records:
+                if r.tx_id in keep:
+                    f.write(json.dumps(asdict(r)) + "\n")
+
+    def _parse(self) -> list[TxRecord]:
+        try:
+            text = self.log_path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return []
+        records = []
+        for line in text.splitlines():
+            try:
+                records.append(TxRecord(**json.loads(line)))
+            except (ValueError, TypeError):
+                continue  # blank, or torn by a crash while appending
+        return records
 
     def read_all(self) -> list[TxRecord]:
+        """All records, oldest first."""
         if not self.log_path.exists():
             return []
-            
-        from deep.core.locks import BaseLock
-        lock = BaseLock(self.log_path.with_suffix(".lock"))
-        # Wait up to 5 seconds to get a clear read
-        try:
-            lock.acquire()
-            records = []
-            content = self.log_path.read_text(encoding="utf-8")
-            for line in content.splitlines():
-                if line.strip():
-                    try:
-                        records.append(TxRecord(**cast(dict, json.loads(line)))) # type: ignore
-                    except Exception:
-                        pass
-            return records
-        except Exception:
-            # If we really can't read, return empty rather than crashing
-            return []
-        finally:
-            lock.release()
+        with self._lock():
+            return self._parse()
+
+    @staticmethod
+    def _incomplete(records: list[TxRecord]) -> list[TxRecord]:
+        finished = {r.tx_id for r in records if r.status in ("COMMIT", "ROLLBACK")}
+        return [r for r in records if r.status == "BEGIN" and r.tx_id not in finished]
 
     def get_incomplete(self) -> list[TxRecord]:
-        """Find transactions that were started but never committed or rolled back."""
-        records = self.read_all()
-        begun: dict[str, TxRecord] = {}
-        completed: set[str] = set()
-        for r in records:
-            if r.status == "BEGIN":
-                begun[r.tx_id] = r
-            elif r.status in ("COMMIT", "ROLLBACK"):
-                completed.add(r.tx_id)
-        
-        return [r for tx_id, r in begun.items() if tx_id not in completed]
+        """Transactions that began but neither committed nor rolled back."""
+        return self._incomplete(self.read_all())
 
     def needs_recovery(self) -> bool:
-        """Check if there are incomplete transactions."""
-        return len(self.get_incomplete()) > 0
+        """Whether a transaction was interrupted (or is running right now)."""
+        return bool(self.get_incomplete())
 
     def verify_record_signature(self, record: TxRecord) -> bool:
         """Verify the HMAC signature of a WAL record.
@@ -202,7 +194,7 @@ class TransactionLog:
             return True  # Unsigned records pass (backward compat)
 
         try:
-            from deep.core.security import KeyManager, CommitSigner # type: ignore
+            from deep.core.security import KeyManager, CommitSigner
             km = KeyManager(self.dg_dir)
             signer = CommitSigner(km)
 
@@ -216,8 +208,9 @@ class TransactionLog:
                 target_object_id=record.target_object_id,
                 branch_ref=record.branch_ref,
                 previous_commit_sha=record.previous_commit_sha,
+                head_value=record.head_value,
             )
-            data = json.dumps(asdict(cast(Any, verify_record)), sort_keys=True).encode("utf-8") # type: ignore
+            data = json.dumps(asdict(verify_record), sort_keys=True).encode("utf-8")
             return signer.verify(data, record.signature, record.signing_key_id)
         except Exception:
             return False
@@ -233,159 +226,80 @@ class TransactionLog:
             results.append((record.tx_id, is_valid))
         return results
 
-    def recover(self):
-        """Perform idempotent recovery on incomplete transactions.
+    def recover(self, timeout: float = 5.0) -> int:
+        """Finish or undo transactions of processes that died.
 
-        GOD MODE: Verifies WAL entry signatures before applying recovery.
+        Holds the repository lock, so a transaction that is still running in
+        another process is never touched. Repeating it is harmless. Returns
+        how many transactions were resolved.
+
+        Raises:
+            TimeoutError: Another process is working in the repository.
         """
-
-        incomplete = self.get_incomplete()
-        if not incomplete:
-            return
-
-        from deep.core.refs import get_branch, update_branch, update_head # type: ignore
-        from deep.storage.objects import read_object_safe # type: ignore
-
-        for record in incomplete:
-            # GOD MODE: Verify signature before trusting the WAL entry
-            if record.signature and not self.verify_record_signature(record):
-                self.rollback(record.tx_id, "Crash recovery: WAL signature verification failed")
-                continue
-
-            # If an operation crashed mid-flight, we need to ensure the branch pointer
-            # is consistent (either rolled back to previous or forward to target).
-            supported_ops = (
-                "commit", "checkout", "merge", "merge-ff", "merge-3way",
-                "reset-hard", "reset-soft", "reset-mixed", "stash-save"
-            )
-            
-            if record.operation in supported_ops and record.branch_ref:
-                objects_dir = self.log_path.parent / "objects"
-                target_fully_written = False
-                
-                if record.target_object_id:
-                    try:
-                        # For commits/merges, ensure the commit object exists.
-                        # For checkout/reset, ensure the target commit exists.
-                        read_object_safe(objects_dir, record.target_object_id)
-                        target_fully_written = True
-                    except (FileNotFoundError, ValueError):
-                        pass
-
-                # If the target object is on disk, we can potentially roll forward the ref.
-                # However, for checkout/reset-hard, rolling forward also implies WD update.
-                # For safety, we only roll forward the ref if it was most likely the last step.
-                
-                current_ref_sha = None
+        if not self.get_incomplete():
+            return 0
+        from deep.core.locks import RepositoryLock
+        with RepositoryLock(self.dg_dir, timeout=timeout):
+            incomplete = self.get_incomplete()
+            for record in incomplete:
+                if not self.verify_record_signature(record):
+                    self.rollback(record.tx_id, "Crash recovery: WAL signature verification failed")
+                    continue
                 try:
-                    from deep.core.refs import resolve_head, get_branch # type: ignore
-                    if record.branch_ref == "HEAD":
-                        current_ref_sha = resolve_head(self.log_path.parent)
-                    elif record.branch_ref.startswith("refs/heads/"):
-                        current_ref_sha = get_branch(self.log_path.parent, record.branch_ref[len("refs/heads/"):]) # type: ignore
-                except Exception:
-                    pass
+                    self._recover_one(record)
+                except (OSError, ValueError, DeepError) as e:
+                    self.rollback(record.tx_id, f"Crash recovery: {e}")
+            return len(incomplete)
 
-                if current_ref_sha == record.target_object_id:
-                    # Pointer already updated! Just commit the WAL entry.
-                    self.commit(record.tx_id)
-                elif target_fully_written and record.operation in (
-                    "commit", "merge", "merge-3way", "merge-ff", "checkout", 
-                    "reset-hard", "reset-mixed", "reset-soft"
-                ):
-                    # Roll forward is safe for these if the target object is fully available.
-                    
-                    # For operations that modify the WD, we MUST restore the WD too.
-                    if record.operation in ("checkout", "reset-hard", "merge", "merge-3way", "merge-ff"):
-                        self._restore_workdir(record.target_object_id, record.previous_commit_sha)
+    def _recover_one(self, record: TxRecord) -> None:
+        """Roll one transaction forward if its result is complete, else back.
 
-                    if record.branch_ref == "HEAD":
-                        update_head(self.log_path.parent, record.target_object_id)
-                    else:
-                        branch_name = record.branch_ref
-                        if branch_name.startswith("refs/heads/"):
-                            branch_name = branch_name[len("refs/heads/"):] # type: ignore
-                        update_branch(self.log_path.parent, branch_name, record.target_object_id)
-                    self.commit(record.tx_id)
-                elif record.previous_commit_sha:
-                    # Rollback the pointer to the previous state for safety.
-                    
-                    # If we are rolling back a WD-modifying op, should we restore old WD?
-                    # For now, rolling back mostly happens if target commit is missing.
-                    if record.branch_ref == "HEAD":
-                        update_head(self.log_path.parent, record.previous_commit_sha)
-                    else:
-                        branch_name = record.branch_ref
-                        if branch_name.startswith("refs/heads/"):
-                            branch_name = branch_name[len("refs/heads/"):] # type: ignore
-                        update_branch(self.log_path.parent, branch_name, record.previous_commit_sha)
-                    self.rollback(record.tx_id, "Crash recovery: rolled back pointer")
-                else:
-                    self.rollback(record.tx_id, "Crash recovery: aborted incomplete transaction")
-            else:
-                self.rollback(record.tx_id, f"Crash recovery: operation '{record.operation}' aborted")
+        Objects are written before the transaction begins, so a transaction
+        whose target commit exists only lacks file and reference updates.
+        """
+        from deep.core.refs import get_branch, resolve_head, update_branch, update_head
+        from deep.storage import odb
 
-    def _restore_workdir(self, commit_sha: str, previous_commit_sha: str = ""):
-        """Restore the working directory to the state of the given commit."""
-        from deep.storage.objects import read_object, Commit # type: ignore
-        from deep.storage.index import DeepIndex, DeepIndexEntry, write_index, read_index_no_lock # type: ignore
-        from deep.core.repository import _get_tree_files # type: ignore
-
-        dg_dir = self.log_path.parent
-        repo_root = dg_dir.parent
-        objects_dir = dg_dir / "objects"
-
-        commit = read_object(objects_dir, commit_sha)
-        if not isinstance(commit, Commit):
+        target, previous = record.target_object_id, record.previous_commit_sha
+        if record.operation not in RECOVERABLE or not record.branch_ref or not target:
+            self.rollback(record.tx_id, f"Crash recovery: operation '{record.operation}' aborted")
             return
-
-        target_files = _get_tree_files(objects_dir, commit.tree_sha)
-        
-        current_index = DeepIndex()
         try:
-            current_index = read_index_no_lock(dg_dir)
-        except Exception:
-            pass
+            complete = odb.read_raw(self.dg_dir / "objects", target)[0] == "commit"
+        except (FileNotFoundError, ValueError):
+            complete = False
 
-        if previous_commit_sha:
-            try:
-                prev_commit = read_object(objects_dir, previous_commit_sha)
-                if isinstance(prev_commit, Commit):
-                    prev_files = _get_tree_files(objects_dir, prev_commit.tree_sha)
-                    for p in prev_files:
-                        if p not in target_files:
-                            full_path = repo_root / p
-                            if full_path.exists():
-                                full_path.unlink()
-                                parent = full_path.parent
-                                while parent != repo_root:
-                                    try:
-                                        parent.rmdir()
-                                    except OSError:
-                                        break
-                                    parent = parent.parent
-                            if p in current_index.entries:
-                                del current_index.entries[p]
-            except Exception:
-                pass
+        branch = None
+        if record.branch_ref == "HEAD":
+            current = resolve_head(self.dg_dir)
+        else:
+            branch = record.branch_ref
+            if branch.startswith("refs/heads/"):
+                branch = branch[len("refs/heads/"):]
+            current = get_branch(self.dg_dir, branch)
 
-        import hashlib as _hashlib
-        for p, sha in target_files.items():
-            full = repo_root / p
-            full.parent.mkdir(parents=True, exist_ok=True)
-            obj = read_object(objects_dir, sha)
-            if hasattr(obj, "data"):
-                full.write_bytes(obj.data)
-            else:
-                full.write_bytes(obj.serialize_content())
-            stat = full.stat()
-            p_hash_full = _hashlib.sha256(p.encode()).digest()
-            p_hash = struct.unpack(">Q", p_hash_full[:8])[0]
-            current_index.entries[p] = DeepIndexEntry(
-                content_hash=sha,
-                mtime_ns=stat.st_mtime_ns,
-                size=stat.st_size,
-                path_hash=p_hash,
-            )
-        
-        write_index(dg_dir, current_index)
+        if current != target:
+            if not complete or (current or "") not in (previous, ""):
+                # The target is unusable, or the branch has moved on since.
+                self.rollback(record.tx_id, "Crash recovery: reference left at its current commit")
+                return
+        if complete and record.operation in CHANGES_WORKTREE:
+            self._finish_worktree(previous, target)
+        if branch is not None:
+            if current != target:
+                update_branch(self.dg_dir, branch, target)
+        elif record.head_value or current != target:
+            update_head(self.dg_dir, record.head_value or target)
+        self.commit(record.tx_id)
+
+    def _finish_worktree(self, previous: str, target: str) -> None:
+        from deep.core.worktree import commit_files, finish_interrupted_switch
+        from deep.storage.index import write_index
+
+        objects_dir = self.dg_dir / "objects"
+        try:
+            old = commit_files(objects_dir, previous)
+        except (FileNotFoundError, ValueError):
+            old = {}
+        index = finish_interrupted_switch(self.dg_dir.parent, old, commit_files(objects_dir, target))
+        write_index(self.dg_dir, index)

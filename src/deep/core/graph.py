@@ -7,7 +7,7 @@ Core graph traversal and rendering for history visualization.
 from __future__ import annotations
 import heapq
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple, Any
+from typing import Dict, List, Optional, Set, Tuple
 from dataclasses import dataclass, field
 
 # Defer these to avoid circular imports if needed, 

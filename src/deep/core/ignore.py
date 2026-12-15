@@ -1,128 +1,148 @@
 """
 deep.core.ignore
-~~~~~~~~~~~~~~~~~~~~~
-``.deepignore`` parsing and glob matching engine.
+~~~~~~~~~~~~~~~~
 
-Supports:
-- Blank lines and comments (``#``)
-- Directory patterns (trailing ``/``)
-- Wildcards (``*``, ``?``, ``[abc]``)
-- Negation patterns (leading ``!``)
+Decides which untracked files to leave out.
+
+Patterns come from ``.deepignore`` and ``.gitignore``, in the root and in any
+subdirectory, with Git's rules: later patterns win, ``!`` re-includes, a
+trailing ``/`` matches directories only, and nothing inside an excluded
+directory can be re-included. In one directory ``.deepignore`` has the last
+word over ``.gitignore``.
 """
 
 from __future__ import annotations
 
-import fnmatch
 import re
 from pathlib import Path
+from typing import Dict, List, NamedTuple, Optional
+
+from deep.core.constants import DEEP_DIR
+
+IGNORE_FILES = (".gitignore", ".deepignore")
+
+
+class Rule(NamedTuple):
+    negated: bool
+    directories_only: bool
+    regex: "re.Pattern[str]"
+
+
+def parse_pattern(line: str) -> Optional[Rule]:
+    """One line of an ignore file; ``None`` for blanks, comments and errors."""
+    pattern = re.sub(r"(?<!\\)\s+$", "", line)
+    if not pattern or pattern.startswith("#"):
+        return None
+    negated = pattern.startswith("!")
+    if negated:
+        pattern = pattern[1:]
+    directories_only = pattern.endswith("/")
+    pattern = pattern.rstrip("/")
+    if not pattern:
+        return None
+    anchored = "/" in pattern
+    pattern = pattern.lstrip("/")
+    try:
+        regex = re.compile(("" if anchored else "(?:.*/)?") + _translate(pattern) + r"\Z", re.DOTALL)
+    except re.error:
+        return None
+    return Rule(negated, directories_only, regex)
+
+
+def _translate(pattern: str) -> str:
+    out = []
+    i, n = 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if pattern.startswith("**/", i) and (i == 0 or pattern[i - 1] == "/"):
+            out.append("(?:.*/)?")
+            i += 3
+            continue
+        if pattern[i:] == "**" and (i == 0 or pattern[i - 1] == "/"):
+            out.append(".+")
+            break
+        if c == "*":
+            while i + 1 < n and pattern[i + 1] == "*":
+                i += 1
+            out.append("[^/]*")
+        elif c == "?":
+            out.append("[^/]")
+        elif c == "[":
+            j = i + 1
+            if j < n and pattern[j] in "!^":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j < n:
+                body = pattern[i + 1:j].replace("\\", "\\\\").replace("[", "\\[")
+                if body[0] in "!^":
+                    body = "^/" + body[1:]
+                out.append(f"[{body}]")
+                i = j
+            else:
+                out.append(re.escape(c))
+        elif c == "\\" and i + 1 < n:
+            i += 1
+            out.append(re.escape(pattern[i]))
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return "".join(out)
+
+
+def _read_rules(path: Path) -> List[Rule]:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return []
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):  # written by Windows PowerShell
+        text = raw.decode("utf-16", "replace")
+    else:
+        text = raw.decode("utf-8-sig", "replace")
+    return [rule for rule in map(parse_pattern, text.splitlines()) if rule]
 
 
 class IgnoreEngine:
-    """Parses .deepignore and evaluates path matches."""
+    """Matches paths against the ignore files of one working directory."""
 
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root
-        # Each rule: (is_negation, regex_pattern)
-        self.rules: list[tuple[bool, re.Pattern]] = []
-        self._load_ignores()
+        self._rules: Dict[str, List[Rule]] = {}
+        self._directories: Dict[str, bool] = {"": False}
 
-    def _compile_pattern(self, pattern: str) -> tuple[bool, re.Pattern]:
-        is_negation = False
-        if pattern.startswith("!"):
-            is_negation = True
-            pattern = pattern[1:]
+    def _rules_in(self, directory: str) -> List[Rule]:
+        rules = self._rules.get(directory)
+        if rules is None:
+            base = self.repo_root / directory if directory else self.repo_root
+            rules = [rule for name in IGNORE_FILES for rule in _read_rules(base / name)]
+            self._rules[directory] = rules
+        return rules
 
-        ends_with_slash = pattern.endswith("/")
-        has_slash = "/" in pattern[:-1] if ends_with_slash else "/" in pattern
-        is_absolute = False
-        if pattern.startswith("/"):
-            is_absolute = True
-            pattern = pattern[1:]
-        elif has_slash and not pattern.startswith("**/"):
-            is_absolute = True
+    def _matches(self, path: str, is_dir: bool) -> bool:
+        """Last matching rule, the closest directory first."""
+        parts = path.split("/")
+        for depth in range(len(parts) - 1, -1, -1):
+            rest = "/".join(parts[depth:])
+            for rule in reversed(self._rules_in("/".join(parts[:depth]))):
+                if (is_dir or not rule.directories_only) and rule.regex.match(rest):
+                    return not rule.negated
+        return False
 
-        res = []
-        if is_absolute:
-            res.append("^")
-        else:
-            res.append("(^|/)")
-
-        i = 0
-        n = len(pattern)
-        while i < n:
-            c = pattern[i]
-            if c == "*":
-                if i + 1 < n and pattern[i+1] == "*":
-                    i += 1
-                    if i + 1 < n and pattern[i+1] == "/":
-                        i += 1
-                        res.append(r"(.*\/)?")
-                    else:
-                        res.append(".*")
-                else:
-                    res.append("[^/]*")
-            elif c == "?":
-                res.append("[^/]")
-            elif c == "[":
-                j = i + 1
-                if j < n and pattern[j] in ("!", "^"):
-                    j += 1
-                while j < n and pattern[j] != "]":
-                    j += 1
-                if j < n:
-                    res.append(pattern[i:j+1].replace("!", "^"))
-                    i = j
-                else:
-                    res.append(re.escape(c))
-            else:
-                res.append(re.escape(c))
-            i += 1
-
-        if not ends_with_slash:
-            res.append("($|/)")
-
-        return is_negation, re.compile("".join(res))
-
-    def _load_ignores(self) -> None:
-        ignore_file = self.repo_root / ".deepignore"
-        # Always ignore .deep
-        self.rules.append(self._compile_pattern(".deep/"))
-
-        if not ignore_file.exists():
-            return
-
-        try:
-            content = ignore_file.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            try:
-                content = ignore_file.read_text(encoding="utf-16")
-            except UnicodeDecodeError:
-                content = ignore_file.read_text(encoding="utf-8", errors="replace")
-
-        for line in content.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            try:
-                self.rules.append(self._compile_pattern(line))
-            except Exception:
-                pass  # Ignore invalid regex
+    def _directory_ignored(self, path: str) -> bool:
+        known = self._directories.get(path)
+        if known is None:
+            parent, _, name = path.rpartition("/")
+            known = name in (DEEP_DIR, ".git") or self._directory_ignored(parent) or self._matches(path, True)
+            self._directories[path] = known
+        return known
 
     def is_ignored(self, rel_path: str, is_dir: bool = False) -> bool:
-        """Return True if the relative path should be ignored.
-        
-        Evaluates rules in order. A matching rule sets the ignored state.
-        A matching negation rule un-sets the ignored state.
-        """
-        rel_path = rel_path.replace("\\", "/")
-        if is_dir and not rel_path.endswith("/"):
-            test_path = rel_path + "/"
-        else:
-            test_path = rel_path
-            
-        ignored = False
-        for is_neg, pat in self.rules:
-            if pat.search(test_path):
-                ignored = not is_neg
-
-        return ignored
+        """Whether a path relative to the repository root is ignored."""
+        path = rel_path.replace("\\", "/")
+        if path.endswith("/"):
+            path, is_dir = path.rstrip("/"), True
+        if is_dir:
+            return self._directory_ignored(path)
+        return self._directory_ignored(path.rpartition("/")[0]) or self._matches(path, False)

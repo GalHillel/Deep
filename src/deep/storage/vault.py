@@ -6,13 +6,15 @@ It replaces legacy packfiles with a versioned, integrity-checked binary containe
 """
 
 from __future__ import annotations
-import os
 import struct
 import zlib
 import hashlib
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, BinaryIO, Union
+from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
+from functools import lru_cache
+
+from deep.utils.utils import AtomicWriter
 
 VAULT_MAGIC = b"DVPF"
 VAULT_VERSION = 1
@@ -42,7 +44,9 @@ class DeepVaultWriter:
         """
         body = bytearray()
         entries: List[VaultEntry] = []
-        
+        # Early readers binary-search the table, so keep it sorted.
+        objects = sorted(objects, key=lambda item: item[0])
+
         # 1. Build body and collect offsets
         for sha, o_type, content in objects:
             offset = len(body)
@@ -76,7 +80,8 @@ class DeepVaultWriter:
         final_data = content + footer
         
         vault_path = self.vault_dir / f"{integrity_hash}.dvpf"
-        vault_path.write_bytes(final_data)
+        with AtomicWriter(vault_path) as aw:
+            aw.write(bytes(final_data))
         
         return integrity_hash, vault_path
 
@@ -86,6 +91,7 @@ class DeepVaultReader:
     def __init__(self, vault_path: Path):
         self.path = vault_path
         self._data = vault_path.read_bytes()
+        self._index: Optional[Dict[bytes, Tuple[int, int]]] = None
         self._validate()
         self._parse_header()
 
@@ -115,25 +121,17 @@ class DeepVaultReader:
         """Find and return (type, raw_content) for a given SHA."""
         sha_bytes = bytes.fromhex(sha)
         
-        # Binary search in the table
-        low = 0
-        high = self.count - 1
-        
-        while low <= high:
-            mid = (low + high) // 2
-            entry_pos = self._table_offset + (mid * 32)
-            mid_sha = self._data[entry_pos : entry_pos + 20]
-            
-            if mid_sha == sha_bytes:
-                off = struct.unpack(">Q", self._data[entry_pos + 20 : entry_pos + 28])[0]
-                size = struct.unpack(">I", self._data[entry_pos + 28 : entry_pos + 32])[0]
-                return self._read_block(off, size)
-            elif mid_sha < sha_bytes:
-                low = mid + 1
-            else:
-                high = mid - 1
-                
-        return None
+        entry = self._entries().get(sha_bytes)
+        return self._read_block(*entry) if entry else None
+
+    def _entries(self) -> Dict[bytes, Tuple[int, int]]:
+        """Object table as a dict; early releases wrote it unsorted."""
+        if self._index is None:
+            self._index = {
+                sha: (off, size) for sha, off, size in struct.iter_unpack(
+                    ">20sQI", self._data[self._table_offset:self._body_offset])
+            }
+        return self._index
 
     def _read_block(self, offset: int, size: int) -> Tuple[str, bytes]:
         pos = self._body_offset + offset
@@ -150,3 +148,9 @@ class DeepVaultReader:
             pos = self._table_offset + (i * 32)
             shas.append(self._data[pos : pos + 20].hex())
         return shas
+
+
+@lru_cache(maxsize=8)
+def open_vault(path: Path) -> DeepVaultReader:
+    """Shared reader; vaults are immutable and named by their checksum."""
+    return DeepVaultReader(path)

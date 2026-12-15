@@ -1,10 +1,19 @@
 """
 deep.core.pipeline
-~~~~~~~~~~~~~~~~~~~~~~
-CI/CD Pipeline runner for Deep.
+~~~~~~~~~~~~~~~~~~
 
-Loads pipeline definitions from `.deep/pipelines/*.json` or `.deep/pipeline.json`
-and executes them sequentially or in parallel.
+Runs the jobs of ``.deepci.yml`` (or ``.deep/pipeline.json``) one after
+another and keeps their results in ``.deep/pipelines/runs``.
+
+.. code-block:: yaml
+
+    jobs:
+      - name: test
+        command: python -m pytest
+        timeout: 600        # seconds, optional
+
+Jobs run on the working directory as it is now, through the system shell and
+with your environment: a pipeline is as trusted as any script in the project.
 """
 
 from __future__ import annotations
@@ -13,27 +22,28 @@ import json
 import os
 import subprocess
 import time
-import threading
-import yaml
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from deep.core.constants import DEEP_DIR
-from typing import Dict, List, Optional, Any
+from typing import Any, Dict, List, Optional
 
-def asdict_deep(obj):
-    if isinstance(obj, list):
-        return [asdict_deep(i) for i in obj]
-    if hasattr(obj, "__dict__"):
-        return {k: asdict_deep(v) for k, v in obj.__dict__.items()}
-    return obj
+import yaml
+
+from deep.core.errors import DeepError
+from deep.utils.utils import AtomicWriter
+
+CONFIG_FILE = ".deepci.yml"
+DEFAULT_TIMEOUT = 600
+MAX_OUTPUT = 200_000
+
 
 @dataclass
 class PipelineJob:
     name: str
     command: str
-    status: str = "pending"  # pending, running, success, failed
+    status: str = "pending"  # pending, running, success, failed, skipped
     duration: float = 0.0
     output: str = ""
+    timeout: float = DEFAULT_TIMEOUT
 
 
 @dataclass
@@ -47,182 +57,92 @@ class PipelineRun:
 
 
 class PipelineRunner:
-    """Executes CI/CD pipelines defined in the repository."""
+    """Creates, runs and lists pipeline runs."""
 
     def __init__(self, dg_dir: Path):
         self.dg_dir = dg_dir
         self.runs_dir = dg_dir / "pipelines" / "runs"
-        self.runs_dir.mkdir(parents=True, exist_ok=True)
 
-    def load_config(self) -> List[Dict]:
-        """Load pipeline configuration from .deepci.yml or .deep/pipeline.json."""
-        # Try .deepci.yml first
-        yml_path = self.dg_dir.parent / ".deepci.yml"
-        if yml_path.exists():
+    def load_config(self) -> List[Dict[str, Any]]:
+        """The configured jobs; empty if there is no configuration.
+
+        Raises:
+            DeepError: The configuration is invalid. A typo must not turn
+                into a pipeline that succeeds without running anything.
+        """
+        for path in (self.dg_dir.parent / CONFIG_FILE, self.dg_dir / "pipeline.json"):
+            if not path.exists():
+                continue
             try:
-                data = yaml.safe_load(yml_path.read_text())
-                if isinstance(data, dict) and "jobs" in data:
-                    return data["jobs"]
-                return []
-            except Exception:
-                pass
-
-        config_path = self.dg_dir / "pipeline.json"
-        if not config_path.exists():
-            return []
-        try:
-            return json.loads(config_path.read_text())
-        except Exception:
-            return []
+                data = yaml.safe_load(path.read_text(encoding="utf-8"))  # JSON is valid YAML
+            except (yaml.YAMLError, UnicodeDecodeError) as e:
+                raise DeepError(f"{path.name} is not valid: {e}") from e
+            jobs = data.get("jobs") if isinstance(data, dict) else data
+            if not isinstance(jobs, list):
+                raise DeepError(f"{path.name} must contain a list of 'jobs'")
+            for number, job in enumerate(jobs, 1):
+                if not isinstance(job, dict) or not job.get("name") or not job.get("command"):
+                    raise DeepError(f"{path.name}: job {number} needs a 'name' and a 'command'")
+            return jobs
+        return []
 
     def create_run(self, commit_sha: str) -> PipelineRun:
-        config = self.load_config()
-        run_id = f"run_{int(time.time())}_{commit_sha[:7]}"
-        
-        # Handle dict or list config
-        if isinstance(config, dict):
-            job_list = config.get("jobs", [])
-        else:
-            job_list = config
-            
-        jobs = [PipelineJob(name=j["name"], command=j["command"]) for j in job_list]
+        jobs = [PipelineJob(name=str(j["name"]), command=str(j["command"]),
+                            timeout=float(j.get("timeout", DEFAULT_TIMEOUT))) for j in self.load_config()]
+        base = run_id = f"run_{int(time.time())}_{commit_sha[:7]}"
+        number = 2
+        while (self.runs_dir / f"{run_id}.json").exists():
+            run_id = f"{base}_{number}"
+            number += 1
         run = PipelineRun(run_id=run_id, commit_sha=commit_sha, jobs=jobs)
         self.save_run(run)
         return run
 
-    def save_run(self, run: PipelineRun):
-        path = self.runs_dir / f"{run.run_id}.json"
-        with open(path, "w") as f:
-            json.dump(asdict_deep(run), f, indent=2)
+    def save_run(self, run: PipelineRun) -> None:
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        with AtomicWriter(self.runs_dir / f"{run.run_id}.json", mode="w") as f:
+            f.write(json.dumps(asdict(run), indent=2))
 
-    def run_pipeline(self, run: PipelineRun, env: Optional[Dict] = None):
-        """Execute all jobs in the pipeline run using SandboxRunner."""
+    def run_pipeline(self, run: PipelineRun, env: Optional[Dict[str, str]] = None) -> None:
+        """Run the jobs in order. After a failure the rest are skipped."""
         run.status = "running"
-        self.save_run(run)
-        
-        from deep.core.security import SandboxRunner
-        # Allowed write paths: tmp and wal
-        allowed = [self.dg_dir / "tmp", self.dg_dir / "wal"]
-        (self.dg_dir / "tmp").mkdir(exist_ok=True)
-        
-        all_success = True
+        failed = False
         for job in run.jobs:
+            if failed:
+                job.status = "skipped"
+                continue
             job.status = "running"
             self.save_run(run)
-            
-            # Use SandboxRunner. Since it expects a script, we'll write a temporary wrapper
-            # if the job is a shell command, or run it directly if it's a script.
-            runner = SandboxRunner(self.dg_dir, allowed_write_paths=allowed)
-            
-            # Simple hack: write command to a temp .py or .sh script
-            # For now, let's assume jobs are python-compatible or simple shell wrappers
-            # We'll stick to a simple subprocess for now but wrap it in sandbox context if possible
-            # Actually, let's just use SandboxRunner as it was intended.
-            
-            start = time.time()
-            try:
-                # Use subprocess.run for safer execution than os.system
-                # We still allow shell-like behavior within the sandbox for CI jobs,
-                # but the environment (PATH) is now hardened in SandboxRunner.
-                script_body = f"""
-import subprocess
-import sys
-import os
-import shlex
-
-cmd = {repr(job.command)}
-try:
-    # Use shlex.split and shell=False to prevent RCE.
-    # We no longer support shell features (pipes/redirects) directly in the command string
-    # for security reasons. Users should use scripts if they need complex logic.
-    parsed_cmd = shlex.split(cmd)
-    
-    # On Windows, 'echo' and other built-ins are not executables. 
-    # To support them safely without shell=True for everything, 
-    # we prepend cmd /c if the executable is not found.
-    import shutil
-    if os.name == 'nt' and shutil.which(parsed_cmd[0]) is None:
-        parsed_cmd = ["cmd", "/c"] + parsed_cmd
-        
-    res = subprocess.run(parsed_cmd, shell=False, capture_output=False)
-    sys.exit(res.returncode)
-except Exception as e:
-    print(f"Pipeline Execution Error: {{e}}", file=sys.stderr)
-    sys.exit(1)
-"""
-                temp_script = self.dg_dir / "tmp" / f"job_{job.name}.py"
-                temp_script.write_text(script_body.strip())
-                
-                res = runner.run(temp_script, timeout=60, cwd=self.dg_dir.parent)
-                job.output = res.stdout + res.stderr
-                if res.exit_code == 0 and not res.timed_out:
-                    job.status = "success"
-                else:
-                    job.status = "failed"
-                    all_success = False
-                
-                # Cleanup
-                if temp_script.exists():
-                    temp_script.unlink()
-            except Exception as e:
-                job.status = "failed"
-                job.output = str(e)
-                all_success = False
-            
-            job.duration = time.time() - start
-            self.save_run(run)
-            
-        run.status = "success" if all_success else "failed"
+            self._run_job(run, job, env or {})
+            failed = job.status == "failed"
+        run.status = "failed" if failed else "success"
         self.save_run(run)
 
-    def list_runs(self) -> List[PipelineRun]:
-        runs = []
-        for p in self.runs_dir.glob("*.json"):
-            try:
-                data = json.loads(p.read_text())
-                # Reconstruct PipelineRun
-                jobs = []
-                for j in data.get("jobs", []):
-                    # Ensure all required keys exist for PipelineJob
-                    job_data = {"name": j["name"], "command": j["command"]}
-                    if "status" in j: job_data["status"] = j["status"]
-                    if "duration" in j: job_data["duration"] = j["duration"]
-                    if "output" in j: job_data["output"] = j["output"]
-                    jobs.append(PipelineJob(**job_data))
-                
-                run = PipelineRun(
-                    run_id=data["run_id"],
-                    commit_sha=data["commit_sha"],
-                    jobs=jobs,
-                    status=data["status"],
-                    start_time=data["start_time"]
-                )
-                runs.append(run)
-            except Exception:
-                continue
-        return sorted(runs, key=lambda x: x.start_time, reverse=True)
+    def _run_job(self, run: PipelineRun, job: PipelineJob, env: Dict[str, str]) -> None:
+        start = time.perf_counter()
+        environment = {**os.environ, "CI": "true", "DEEP_COMMIT": run.commit_sha, **env}
+        try:
+            result = subprocess.run(job.command, shell=True, cwd=str(self.dg_dir.parent), env=environment,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    timeout=job.timeout)
+            output = result.stdout
+            job.status = "success" if result.returncode == 0 else "failed"
+            note = "" if result.returncode == 0 else f"\n[exit code {result.returncode}]"
+        except subprocess.TimeoutExpired as e:
+            output, job.status, note = e.stdout or b"", "failed", f"\n[stopped after {job.timeout:g}s]"
+        except OSError as e:
+            output, job.status, note = b"", "failed", str(e)
+        job.output = output.decode("utf-8", "replace")[-MAX_OUTPUT:] + note
+        job.duration = time.perf_counter() - start
 
-    def cascade_to_dependents(self, commit_sha: str):
-        """Trigger pipelines in sibling repos that depend on this one."""
-        repo_name = self.dg_dir.parent.name
-        parent_dir = self.dg_dir.parent.parent
-        
-        cascaded = []
-        for sibling in parent_dir.iterdir():
-            if sibling.is_dir() and sibling.name != repo_name:
-                sib_dg = sibling / DEEP_DIR
-                if sib_dg.exists():
-                    sib_runner = PipelineRunner(sib_dg)
-                    sib_config = sib_runner.load_config()
-                    # Check if sibling depends on us (simulated check)
-                    # In a real system, pipeline.json would have "depends_on": ["repo_name"]
-                    if isinstance(sib_config, dict):
-                        deps = sib_config.get("dependencies", [])
-                    else:
-                        deps = [] # fallback if list
-                        
-                    if any(dep.get("repo") == repo_name for dep in deps):
-                        run = sib_runner.create_run(f"cascade_from_{repo_name}_{commit_sha[:7]}")
-                        threading.Thread(target=sib_runner.run_pipeline, args=(run,), daemon=True).start()
-                        cascaded.append(sibling.name)
-        return cascaded
+    def list_runs(self) -> List[PipelineRun]:
+        """All runs, newest first."""
+        runs = []
+        for path in self.runs_dir.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                data["jobs"] = [PipelineJob(**job) for job in data.get("jobs", [])]
+                runs.append(PipelineRun(**data))
+            except (ValueError, TypeError, OSError):
+                continue  # damaged, or from an incompatible version
+        return sorted(runs, key=lambda r: (r.start_time, r.run_id), reverse=True)

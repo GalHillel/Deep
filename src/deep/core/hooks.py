@@ -7,22 +7,43 @@ Supports pre-commit, pre-push, post-merge, etc.
 """
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Optional, List
 
-from deep.utils.utils import DeepError
+from deep.core.errors import DeepError
 
 class HookError(DeepError):
     """Raised when a hook fails."""
     pass
 
+def _interpreter(hook: Path) -> List[str]:
+    """What runs *hook*. Windows does not know ``#!`` lines."""
+    if hook.suffix == ".py":
+        return [sys.executable]
+    if sys.platform != "win32" or hook.suffix:
+        return []
+    with hook.open("rb") as f:
+        line = f.readline(200)
+    if not line.startswith(b"#!"):
+        return []
+    words = line[2:].decode("utf-8", "replace").split()
+    name = words[-1].rsplit("/", 1)[-1] if words else ""
+    if name.startswith("python"):
+        return [sys.executable]
+    program = shutil.which(name) or shutil.which("sh")
+    if program is None:
+        raise HookError(f"Hook '{hook.name}' needs '{name}', which is not installed.")
+    return [program]
+
+
 def run_hook(dg_dir: Path, hook_name: str, args: Optional[List[str]] = None) -> bool:
     """Run a repository hook script.
     
     Hooks are located in .deep/hooks/<hook_name>.
-    On Windows, it looks for <hook_name>.bat, <hook_name>.exe, or <hook_name>.py.
+    <hook_name>.py runs everywhere; Windows also looks for .bat, .exe and .cmd.
     
     Args:
         dg_dir: Path to the .deep directory.
@@ -41,9 +62,7 @@ def run_hook(dg_dir: Path, hook_name: str, args: Optional[List[str]] = None) -> 
         
     # Find the hook script
     hook_path = None
-    possible_extensions = ["", ".bat", ".exe", ".py", ".cmd"]
-    if sys.platform != "win32":
-        possible_extensions = [""]
+    possible_extensions = ["", ".bat", ".exe", ".py", ".cmd"] if sys.platform == "win32" else ["", ".py"]
         
     for ext in possible_extensions:
         p = hooks_dir / f"{hook_name}{ext}"
@@ -54,9 +73,7 @@ def run_hook(dg_dir: Path, hook_name: str, args: Optional[List[str]] = None) -> 
     if not hook_path:
         return True
         
-    cmd = [str(hook_path)]
-    if hook_path.suffix == ".py":
-        cmd = [sys.executable, str(hook_path)]
+    cmd = [*_interpreter(hook_path), str(hook_path)]
         
     if args:
         cmd.extend(args)

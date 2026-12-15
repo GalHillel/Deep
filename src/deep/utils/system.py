@@ -5,12 +5,15 @@ deep.utils.system
 System-level utilities for robust file and directory operations.
 """
 
+from __future__ import annotations
+
 import os
 import shutil
+import sys
 import time
 import logging
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable
 
 logger = logging.getLogger("deep.utils.system")
 
@@ -20,27 +23,24 @@ def safe_rmtree(path: Path | str, retries: int = 5, delay: float = 0.2, ignore_e
     if not path.exists():
         return
 
-    def on_error(func: Callable, p: str, exc_info: Exception):
-        # Already deleted or not found
-        if isinstance(exc_info, FileNotFoundError):
+    def on_error(func: Callable, p: str, exc_info):
+        error = exc_info[1] if isinstance(exc_info, tuple) else exc_info
+        if isinstance(error, FileNotFoundError):
             return
-            
-        # Handle PermissionError / Access Denied (often WinError 32)
-        if isinstance(exc_info, PermissionError):
-            # Try to reset permissions in case it's read-only
+        if isinstance(error, PermissionError):  # often a read-only file on Windows
             try:
                 os.chmod(p, 0o777)
                 func(p)
                 return
-            except Exception:
+            except OSError:
                 pass
-        
-        # If we reach here, we couldn't handle it immediately
-        raise exc_info
+        raise error
 
+    # "onexc" replaced "onerror" in Python 3.12
+    handler = {"onexc" if sys.version_info >= (3, 12) else "onerror": on_error}
     for i in range(retries):
         try:
-            shutil.rmtree(path, onexc=on_error)
+            shutil.rmtree(path, **handler)
             return
         except (PermissionError, OSError) as e:
             if i == retries - 1:

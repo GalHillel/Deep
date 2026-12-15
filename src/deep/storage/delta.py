@@ -1,129 +1,134 @@
 """
-deep.core.delta
-~~~~~~~~~~~~~~~~~~~~~
-Delta compression engine for space-efficient object storage.
+deep.storage.delta
+~~~~~~~~~~~~~~~~~~
 
-Based on instruction-based diffs:
-- COPY <src_offset> <len>
-- INSERT <data>
+Delta compression for Deep's storage packs.
+
+A delta is ``<target size: u64>`` followed by instructions:
+
+- ``0x80 <offset: u64> <length: u64>``: copy a range of the source
+- ``0x00 <length: u64> <bytes>``: insert literal bytes
+
+Matching works like rsync: the source is indexed at fixed block boundaries,
+and the target is scanned at every byte offset for a block that exists in the
+source. A hit is then extended in both directions, so one long unchanged
+region costs a single copy instruction.
 """
 
 from __future__ import annotations
+
 import struct
+from typing import Dict, List, Optional
 
-def create_delta(source: bytes, target: bytes) -> bytes:
-    """Create a delta that transforms source into target using Rabin-Karp rolling hash."""
-    delta = bytearray()
-    delta.extend(struct.pack(">Q", len(target)))
-    
-    BLOCK_SIZE = 16
-    if len(source) < BLOCK_SIZE or len(target) < BLOCK_SIZE:
-        return _encode_insert(target)
+BLOCK_SIZE = 16
+#: Blocks that repeat more often than this (zero padding, separators) keep
+#: only their first positions; unbounded buckets make matching quadratic.
+MAX_CANDIDATES = 8
+MAX_TARGET_SIZE = 2 * 1024 * 1024 * 1024
 
-    # Simple Rolling Hash parameters
-    BASE = 257
-    MOD = 10**9 + 7
-    # Precompute BASE^(BLOCK_SIZE-1) % MOD
-    BASE_L = pow(BASE, BLOCK_SIZE - 1, MOD)
+_COPY = 0x80
+_INSERT = 0x00
 
-    # Build hash index for source
-    source_index: dict[int, list[int]] = {}
-    
-    # Hash of first block
-    curr_h = 0
-    for i in range(BLOCK_SIZE):
-        curr_h = (curr_h * BASE + source[i]) % MOD
-    source_index[curr_h] = [0]
-    
-    for i in range(1, len(source) - BLOCK_SIZE + 1):
-        curr_h = (curr_h - source[i - 1] * BASE_L) % MOD
-        curr_h = (curr_h * BASE + source[i + BLOCK_SIZE - 1]) % MOD
-        if curr_h not in source_index:
-            source_index[curr_h] = []
-        source_index[curr_h].append(i)
 
-    t_idx = 0
-    insert_start = 0
-    
-    # Roll through target
-    if t_idx <= len(target) - BLOCK_SIZE:
-        t_hash = 0
-        for i in range(BLOCK_SIZE):
-            t_hash = (t_hash * BASE + target[t_idx + i]) % MOD
+class DeltaIndex:
+    """Block index of one source buffer, reusable across many targets."""
 
-    while t_idx <= len(target) - BLOCK_SIZE:
-        best_match_off = -1
-        best_match_len = 0
-        
-        if t_hash in source_index:
-            # Hash match, verify and extend
-            t_block = target[t_idx : t_idx + BLOCK_SIZE]
-            for s_off in source_index[t_hash]:
-                if source[s_off : s_off + BLOCK_SIZE] == t_block:
-                    match_len = BLOCK_SIZE
-                    while (t_idx + match_len < len(target) and 
-                           s_off + match_len < len(source) and 
-                           target[t_idx + match_len] == source[s_off + match_len]):
-                        match_len += 1
-                    
-                    if match_len > best_match_len:
-                        best_match_len = match_len
-                        best_match_off = s_off
+    __slots__ = ("source", "blocks")
 
-        if best_match_len >= BLOCK_SIZE:
-            # Encode pending inserts
-            if t_idx > insert_start:
-                ins_len = t_idx - insert_start
-                delta.append(0x00)
-                delta.extend(struct.pack(">Q", ins_len))
-                delta.extend(target[insert_start : t_idx])
-                
-            # Encode COPY
-            delta.append(0x80)
-            delta.extend(struct.pack(">QQ", best_match_off, best_match_len))
-            t_idx += best_match_len
-            insert_start = t_idx
-            
-            # Recalculate hash for new position
-            if t_idx <= len(target) - BLOCK_SIZE:
-                t_hash = 0
-                for i in range(BLOCK_SIZE):
-                    t_hash = (t_hash * BASE + target[t_idx + i]) % MOD
+    def __init__(self, source: bytes) -> None:
+        self.source = source
+        blocks: Dict[bytes, List[int]] = {}
+        for off in range(0, len(source) - BLOCK_SIZE + 1, BLOCK_SIZE):
+            bucket = blocks.setdefault(source[off:off + BLOCK_SIZE], [])
+            if len(bucket) < MAX_CANDIDATES:
+                bucket.append(off)
+        self.blocks = blocks
+
+
+def _common_run(a: bytes, a_off: int, b: bytes, b_off: int) -> int:
+    """Length of the common run starting at the two offsets.
+
+    Gallops forward with growing slices, then halves into the first block
+    that differs, so the comparison itself runs in C.
+    """
+    limit = min(len(a) - a_off, len(b) - b_off)
+    done, step = 0, 64
+    while done < limit:
+        n = min(step, limit - done)
+        if a[a_off + done:a_off + done + n] == b[b_off + done:b_off + done + n]:
+            done += n
+            step *= 2
+        elif n == 1:
+            break
         else:
-            # Advance by 1
-            t_idx += 1
-            if t_idx <= len(target) - BLOCK_SIZE:
-                t_hash = (t_hash - target[t_idx - 1] * BASE_L) % MOD
-                t_hash = (t_hash * BASE + target[t_idx + BLOCK_SIZE - 1]) % MOD
+            limit = done + n
+            step = n // 2
+    return done
 
-    # Encode remaining inserts
-    if insert_start < len(target):
-        ins_len = len(target) - insert_start
-        delta.append(0x00)
-        delta.extend(struct.pack(">Q", ins_len))
-        delta.extend(target[insert_start : len(target)])
-        
-    return bytes(delta)
+
+def create_delta(source: bytes, target: bytes,
+                 index: Optional[DeltaIndex] = None,
+                 max_size: Optional[int] = None) -> bytes:
+    """Create a delta that transforms ``source`` into ``target``.
+
+    With ``max_size`` the work stops as soon as the delta is known to be
+    larger than that, and ``b""`` is returned.
+    """
+    out = bytearray(struct.pack(">Q", len(target)))
+    pos = 0
+    pending = 0
+    last = len(target) - BLOCK_SIZE
+    if len(source) >= BLOCK_SIZE and last >= 0:
+        blocks = (index or DeltaIndex(source)).blocks
+        while pos <= last:
+            candidates = blocks.get(target[pos:pos + BLOCK_SIZE])
+            if candidates is None:
+                pos += 1
+                if max_size is not None and len(out) + pos - pending > max_size:
+                    return b""
+                continue
+            best_off, best_len = 0, 0
+            for off in candidates:
+                length = _common_run(source, off, target, pos)
+                if length > best_len:
+                    best_off, best_len = off, length
+            # Grow the match backwards over bytes not emitted yet.
+            while pos > pending and best_off > 0 and source[best_off - 1] == target[pos - 1]:
+                pos -= 1
+                best_off -= 1
+                best_len += 1
+            if pos > pending:
+                out += struct.pack(">BQ", _INSERT, pos - pending)
+                out += target[pending:pos]
+            out += struct.pack(">BQQ", _COPY, best_off, best_len)
+            pos += best_len
+            pending = pos
+
+    if pending < len(target):
+        out += struct.pack(">BQ", _INSERT, len(target) - pending)
+        out += target[pending:]
+    if max_size is not None and len(out) > max_size:
+        return b""
+    return bytes(out)
+
 
 def apply_delta(source: bytes, delta: bytes) -> bytes:
-    """Reconstruct target by applying delta to source."""
+    """Reconstruct the target by applying ``delta`` to ``source``."""
     if not delta:
         return b""
     if len(delta) < 8:
         raise ValueError("Delta too short")
-        
-    target_size = struct.unpack(">Q", delta[:8])[0]
-    if target_size > 500 * 1024 * 1024:
+
+    target_size = struct.unpack_from(">Q", delta)[0]
+    if target_size > MAX_TARGET_SIZE:
         raise ValueError("Delta target size too large")
 
     out = bytearray()
-    
     idx = 8
     while idx < len(delta):
         cmd = delta[idx]
         idx += 1
-        if cmd == 0x80:
-            # COPY
+        if cmd == _COPY:
             if idx + 16 > len(delta):
                 raise ValueError("Delta copy command truncated")
             off, length = struct.unpack_from(">QQ", delta, idx)
@@ -132,9 +137,8 @@ def apply_delta(source: bytes, delta: bytes) -> bytes:
                 raise ValueError("Delta copy out of bounds of source")
             if len(out) + length > target_size:
                 raise ValueError("Delta copy exceeds target size")
-            out.extend(source[off : off + length])
-        elif cmd == 0x00:
-            # INSERT
+            out += source[off:off + length]
+        elif cmd == _INSERT:
             if idx + 8 > len(delta):
                 raise ValueError("Delta insert command truncated")
             length = struct.unpack_from(">Q", delta, idx)[0]
@@ -143,21 +147,12 @@ def apply_delta(source: bytes, delta: bytes) -> bytes:
                 raise ValueError("Delta insert data truncated")
             if len(out) + length > target_size:
                 raise ValueError("Delta insert exceeds target size")
-            out.extend(delta[idx : idx + length])
+            out += delta[idx:idx + length]
             idx += length
         else:
             raise ValueError(f"Invalid delta command: {cmd}")
-            
-    if len(out) != target_size:
-        raise ValueError(f"Delta application failed: size mismatch (expected {target_size}, got {len(out)})")
-        
-    return bytes(out)
 
-def _encode_insert(data: bytes) -> bytes:
-    """Helper to encode a pure insert delta."""
-    delta = bytearray()
-    delta.extend(struct.pack(">Q", len(data)))
-    delta.append(0x00)
-    delta.extend(struct.pack(">Q", len(data)))
-    delta.extend(data)
-    return bytes(delta)
+    if len(out) != target_size:
+        raise ValueError(
+            f"Delta application failed: size mismatch (expected {target_size}, got {len(out)})")
+    return bytes(out)

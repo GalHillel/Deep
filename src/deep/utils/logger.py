@@ -85,6 +85,8 @@ class DeepLogger:
         logger = logging.getLogger(name)
         logger.setLevel(logging.DEBUG) # Internal level is always high; sinks control filtering
         
+        logger.propagate = False  # each logger has its own handlers
+
         # Avoid duplicate handlers if re-initialized
         if not logger.handlers:
             # Console Handler

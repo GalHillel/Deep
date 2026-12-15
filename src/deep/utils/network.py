@@ -8,54 +8,27 @@ from __future__ import annotations
 import urllib.request
 import urllib.error
 import json
-import os
 import re
 from typing import Dict, Any, Optional
 from pathlib import Path
 
 from deep.core.config import Config
+from deep.network.auth import get_auth_token
 from deep.utils.ux import print_error, print_info
 
 GITHUB_API_BASE = "https://api.github.com/repos"
 
 def get_github_remote(repo_root: Path) -> Optional[str]:
-    """Parse remote.origin.url and return 'owner/repo' if it's a GitHub URL."""
-    try:
-        config_path = repo_root / ".deep" / "config"
-        if not config_path.exists():
-            return None
-        
-        content = config_path.read_text()
-        match = re.search(r'\[remote "origin"\]\s+url = (.*)', content)
-        if not match:
-            return None
-        
-        url = match.group(1).strip()
-        if "github.com" not in url:
-            return None
-            
-        # Robust parsing
-        if url.startswith("git@github.com:"):
-            # git@github.com:owner/repo.git
-            path = url.split("git@github.com:")[1]
-        elif url.startswith("https://github.com/"):
-            # https://github.com/owner/repo.git
-            path = url.split("https://github.com/")[1]
-        elif "github.com/" in url:
-            path = url.split("github.com/")[1]
-        else:
-            return None
-            
-        if path.endswith(".git"):
-            path = path[:-4]
-            
-        return path
-    except Exception:
-        return None
+    """Return 'owner/repo' if the remote 'origin' is on GitHub."""
+    url = Config(repo_root).get("remote.origin.url") or ""
+    match = re.match(r"(?:https?://(?:[^@/]+@)?|ssh://git@|git@)github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
+    return match.group(1) if match else None
 
-def get_token() -> str | None:
-    """Retrieve GitHub token from environment."""
-    return os.environ.get("GH_TOKEN") or os.environ.get("DEEP_TOKEN")
+
+def get_token() -> Optional[str]:
+    """GitHub token from the environment."""
+    return get_auth_token("github.com")
+
 
 def api_request(path: str, method: str = "GET", data: Optional[Dict[str, Any]] = None, verbose: bool = False) -> Any:
     """Perform a GitHub API request using urllib."""

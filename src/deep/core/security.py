@@ -1,10 +1,13 @@
 """
 deep.core.security
-~~~~~~~~~~~~~~~~~~~~~~~
-GOD MODE Security Engine: Cryptographic commit signing, Merkle audit chains,
-sandbox execution isolation, and Zero-Trust P2P verification.
+~~~~~~~~~~~~~~~~~~
 
-Preserves original SecurityMonitor and SecurityAlert classes untouched.
+Signing keys, commit signatures, and isolated script runs.
+
+Signatures are HMAC-SHA256 codes made with a key from ``.deep/keys``. They
+prove that a commit was not altered by anyone without that key. They are not
+public-key signatures: whoever can check one can also create one, so they
+suit one person or a team sharing a key, not proof of identity to others.
 """
 
 from __future__ import annotations
@@ -13,174 +16,157 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from deep.core.errors import DeepError
+from deep.utils.utils import AtomicWriter
 
-# ── Original Security Classes (PRESERVED) ───────────────────────────
-
-
-@dataclass
-class SecurityAlert:
-    severity: str  # "low", "medium", "high", "critical"
-    message: str
-    node_id: str
-    timestamp: float = field(default_factory=time.time)
+PASSPHRASE_ENV = "DEEP_KEYRING_PASSPHRASE"
+_LEGACY_PASSPHRASE_ENV = "DEEP_PASSPHRASE"
+_LEGACY_DEFAULT = "deep_default_insecure_passphrase"
+_SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1}
 
 
-class SecurityMonitor:
-    """Monitors repository and P2P activity for anomalies."""
-
-    def __init__(self, dg_dir: Path):
-        self.dg_dir = dg_dir
-        self.alerts: list[SecurityAlert] = []
-
-    def analyze_p2p_request(self, peer_id: str, request_type: str) -> bool:
-        """Analyze a P2P request and return True if suspicious."""
-        return False
-
-    def detect_commit_anomaly(self, commit_count: int, timeframe_sec: int) -> bool:
-        """Detect unusual commit volume (AI-inspired heuristic)."""
-        if timeframe_sec < 10 and commit_count > 100:
-            self.alerts.append(SecurityAlert(
-                severity="high",
-                message=f"Anomaly: Extreme commit volume ({commit_count} in {timeframe_sec}s)",
-                node_id="local"
-            ))
-            return True
-        return False
-
-    def check_unauthorized_access(self, user: str, resource: str) -> bool:
-        """Verify access against RBAC (simulated)."""
-        return True
-
-    def get_alerts(self) -> list[SecurityAlert]:
-        return self.alerts
+class KeyringError(DeepError):
+    """The key file cannot be opened."""
 
 
-# ── GOD MODE: Key Management ────────────────────────────────────────
-
+# ── Key storage ──────────────────────────────────────────────────────
 
 @dataclass
 class SigningKey:
-    """Represents a signing key with metadata."""
     key_id: str
-    secret: bytes  # HMAC secret key (32 bytes)
+    secret: bytes  # 32 random bytes
     created_at: float
     status: str = "active"  # "active" or "revoked"
     algorithm: str = "HMAC-SHA256"
 
     def to_dict(self) -> dict:
-        return {
-            "key_id": self.key_id,
-            "secret_hex": self.secret.hex(),
-            "created_at": self.created_at,
-            "status": self.status,
-            "algorithm": self.algorithm,
-        }
+        return {"key_id": self.key_id, "secret_hex": self.secret.hex(), "created_at": self.created_at,
+                "status": self.status, "algorithm": self.algorithm}
 
     @classmethod
     def from_dict(cls, d: dict) -> "SigningKey":
-        return cls(
-            key_id=d["key_id"],
-            secret=bytes.fromhex(d["secret_hex"]),
-            created_at=d["created_at"],
-            status=d.get("status", "active"),
-            algorithm=d.get("algorithm", "HMAC-SHA256"),
-        )
+        return cls(key_id=d["key_id"], secret=bytes.fromhex(d["secret_hex"]), created_at=d["created_at"],
+                   status=d.get("status", "active"), algorithm=d.get("algorithm", "HMAC-SHA256"))
+
+
+def _keystream_xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
+    """HMAC-SHA256 in counter mode."""
+    stream = b"".join(hmac.new(key, nonce + i.to_bytes(8, "big"), hashlib.sha256).digest()
+                      for i in range((len(data) + 31) // 32))
+    return bytes(a ^ b for a, b in zip(data, stream))
+
+
+def _derive(passphrase: str, salt: bytes) -> Tuple[bytes, bytes]:
+    keys = hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, dklen=64, **_SCRYPT)
+    return keys[:32], keys[32:]
+
+
+def _seal(passphrase: str, data: bytes) -> bytes:
+    """Encrypt, then authenticate. Salt and nonce are new every time."""
+    salt, nonce = os.urandom(16), os.urandom(16)
+    encryption_key, mac_key = _derive(passphrase, salt)
+    ciphertext = _keystream_xor(encryption_key, nonce, data)
+    tag = hmac.new(mac_key, salt + nonce + ciphertext, hashlib.sha256).hexdigest()
+    return json.dumps({"version": 2, "kdf": "scrypt", "salt": salt.hex(), "nonce": nonce.hex(),
+                       "data": ciphertext.hex(), "tag": tag}).encode("ascii")
+
+
+def _open_sealed(passphrase: str, blob: dict) -> bytes:
+    salt, nonce, ciphertext = (bytes.fromhex(blob[k]) for k in ("salt", "nonce", "data"))
+    encryption_key, mac_key = _derive(passphrase, salt)
+    expected = hmac.new(mac_key, salt + nonce + ciphertext, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, blob["tag"]):
+        raise KeyringError(f"cannot open the keyring: wrong {PASSPHRASE_ENV}, or the file is damaged")
+    return _keystream_xor(encryption_key, nonce, ciphertext)
+
+
+def _open_legacy(passphrase: str, raw: bytes) -> bytes:
+    """Format of early versions; only read, never written."""
+    key = hashlib.sha256(passphrase.encode("utf-8")).digest()
+    stream = b"".join(hashlib.sha256(key + i.to_bytes(4, "big")).digest() for i in range((len(raw) + 31) // 32))
+    return bytes(a ^ b for a, b in zip(raw, stream))
 
 
 class KeyManager:
-    """Manages signing keys stored at .deep/keys/keyring.enc.
+    """The signing keys of a repository.
 
-    Supports key generation, rotation, and revocation.
+    Keys are encrypted if a passphrase is given or ``DEEP_KEYRING_PASSPHRASE``
+    is set (``keyring.enc``). Otherwise they are stored as plain JSON that only
+    the owner may read (``keyring.json``), like an SSH key without a passphrase.
     """
 
     def __init__(self, dg_dir: Path, passphrase: Optional[str] = None):
-        import os
         self.keys_dir = dg_dir / "keys"
-        self.keyring_path = self.keys_dir / "keyring.enc"
-        self.passphrase = passphrase or os.environ.get("DEEP_PASSPHRASE", "deep_default_insecure_passphrase")
+        self.encrypted_path = self.keys_dir / "keyring.enc"
+        self.plain_path = self.keys_dir / "keyring.json"
+        self.passphrase = (passphrase or os.environ.get(PASSPHRASE_ENV)
+                           or os.environ.get(_LEGACY_PASSPHRASE_ENV) or None)
         self._keys: Dict[str, SigningKey] = {}
         self._load()
 
-    def _cipher(self, data: bytes) -> bytes:
-        import hashlib, struct
-        key = hashlib.sha256(self.passphrase.encode("utf-8")).digest()
-        out = bytearray()
-        for i in range(0, len(data), 32):
-            keystream = hashlib.sha256(key + struct.pack(">I", i // 32)).digest()
-            chunk = data[i:i+32]
-            for b1, b2 in zip(chunk, keystream):
-                out.append(b1 ^ b2)
-        return bytes(out)
+    @property
+    def keyring_path(self) -> Path:
+        return self.encrypted_path if self.passphrase else self.plain_path
 
-    def _load(self):
-        # Fallback to plaintext json for backwards compatibility if .enc doesn't exist
-        legacy_path = self.keys_dir / "keyring.json"
-        
-        try:
-            if self.keyring_path.exists():
-                raw = self.keyring_path.read_bytes()
-                decrypted = self._cipher(raw).decode("utf-8")
-                data = json.loads(decrypted)
-            elif legacy_path.exists():
-                data = json.loads(legacy_path.read_text(encoding="utf-8"))
+    def _load(self) -> None:
+        if self.encrypted_path.exists():
+            raw = self.encrypted_path.read_bytes()
+            try:
+                blob = json.loads(raw)
+            except ValueError:
+                blob = None
+            if isinstance(blob, dict) and blob.get("version") == 2:
+                if not self.passphrase:
+                    raise KeyringError(f"the keyring is encrypted: set {PASSPHRASE_ENV}")
+                data = _open_sealed(self.passphrase, blob)
             else:
-                return
-                
-            for kd in data.get("keys", []):
-                key = SigningKey.from_dict(kd)
-                self._keys[key.key_id] = key
-        except Exception:
-            pass
+                data = _open_legacy(self.passphrase or _LEGACY_DEFAULT, raw)
+        elif self.plain_path.exists():
+            data = self.plain_path.read_bytes()
+        else:
+            return
+        try:
+            keys = [SigningKey.from_dict(d) for d in json.loads(data.decode("utf-8"))["keys"]]
+        except (ValueError, KeyError, TypeError) as e:
+            # Never treat this as "no keys": saving would then erase them.
+            raise KeyringError(f"cannot read the keyring in {self.keys_dir}: wrong passphrase, "
+                               f"or the file is damaged") from e
+        self._keys = {key.key_id: key for key in keys}
 
-    def _save(self):
+    def _save(self) -> None:
         self.keys_dir.mkdir(parents=True, exist_ok=True)
-        from deep.utils.utils import AtomicWriter
-        
         payload = json.dumps({"keys": [k.to_dict() for k in self._keys.values()]}, indent=2).encode("utf-8")
-        encrypted = self._cipher(payload)
-        
         with AtomicWriter(self.keyring_path, mode="wb") as aw:
-            aw.write(encrypted)
-            
-        legacy_path = self.keys_dir / "keyring.json"
-        if legacy_path.exists():
-            legacy_path.unlink() # Delete legacy plaintext file
+            aw.write(_seal(self.passphrase, payload) if self.passphrase else payload)
+        os.chmod(self.keyring_path, 0o600)
+        other = self.plain_path if self.passphrase else self.encrypted_path
+        other.unlink(missing_ok=True)
 
     def generate_key(self, key_id: Optional[str] = None) -> SigningKey:
-        """Generate a new HMAC-SHA256 signing key."""
-        if key_id is None:
-            key_id = f"key_{int(time.time())}_{os.urandom(4).hex()}"
-        secret = os.urandom(32)
-        key = SigningKey(
-            key_id=key_id,
-            secret=secret,
-            created_at=time.time(),
-            status="active",
-        )
-        self._keys[key_id] = key
+        key = SigningKey(key_id=key_id or f"key_{int(time.time())}_{os.urandom(4).hex()}",
+                         secret=os.urandom(32), created_at=time.time())
+        self._keys[key.key_id] = key
         self._save()
         return key
 
     def get_active_key(self) -> Optional[SigningKey]:
-        """Return the most recent active key."""
+        """The newest key that is not revoked."""
         active = [k for k in self._keys.values() if k.status == "active"]
-        if not active:
-            return None
-        return max(active, key=lambda k: k.created_at)
+        return max(active, key=lambda k: k.created_at) if active else None
 
     def get_key(self, key_id: str) -> Optional[SigningKey]:
         return self._keys.get(key_id)
 
     def revoke_key(self, key_id: str) -> bool:
-        """Revoke a key by ID. Returns True if found and revoked."""
         key = self._keys.get(key_id)
         if key is None:
             return False
@@ -189,326 +175,127 @@ class KeyManager:
         return True
 
     def rotate_key(self, old_key_id: Optional[str] = None) -> SigningKey:
-        """Generate a new key and revoke the old one."""
-        if old_key_id:
-            self.revoke_key(old_key_id)
-        elif self.get_active_key():
-            self.revoke_key(self.get_active_key().key_id)
+        """Revoke a key (default: the active one) and create its successor."""
+        active = self.get_active_key()
+        old = old_key_id or (active.key_id if active else None)
+        if old:
+            self.revoke_key(old)
         return self.generate_key()
 
     def list_keys(self) -> List[SigningKey]:
         return list(self._keys.values())
 
 
-# ── GOD MODE: Commit Signing ────────────────────────────────────────
-
+# ── Signatures ───────────────────────────────────────────────────────
 
 class CommitSigner:
-    """Signs and verifies commit content using HMAC-SHA256."""
+    """Creates and checks HMAC-SHA256 signatures."""
 
     def __init__(self, key_manager: KeyManager):
         self.key_manager = key_manager
 
     def sign(self, data: bytes, key_id: Optional[str] = None) -> Tuple[str, str]:
-        """Sign data and return (signature_hex, key_id).
-
-        Args:
-            data: The bytes to sign (commit serialized content).
-            key_id: Optional specific key to use. If None, uses active key.
-
-        Returns:
-            Tuple of (hex signature string, key_id used).
+        """Return ``(signature in hex, key ID)``.
 
         Raises:
-            ValueError: If no active signing key is available.
+            ValueError: There is no usable key.
         """
-        if key_id:
-            key = self.key_manager.get_key(key_id)
-        else:
-            key = self.key_manager.get_active_key()
-
+        key = self.key_manager.get_key(key_id) if key_id else self.key_manager.get_active_key()
         if key is None:
             raise ValueError("No active signing key available")
         if key.status == "revoked":
             raise ValueError(f"Key {key.key_id} has been revoked")
-
-        sig = hmac.new(key.secret, data, hashlib.sha256).hexdigest()
-        return sig, key.key_id
+        return hmac.new(key.secret, data, hashlib.sha256).hexdigest(), key.key_id
 
     def verify(self, data: bytes, signature_hex: str, key_id: str) -> bool:
-        """Verify a signature against data using the specified key.
-
-        Returns True if valid, False otherwise. Returns False for revoked keys.
-        """
+        """False for a wrong signature and for an unknown or revoked key."""
         key = self.key_manager.get_key(key_id)
-        if key is None:
+        if key is None or key.status == "revoked":
             return False
-        if key.status == "revoked":
-            return False
-
         expected = hmac.new(key.secret, data, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected, signature_hex)
+        return hmac.compare_digest(expected.encode(), str(signature_hex).encode("utf-8", "replace"))
 
     def verify_commit(self, commit_obj: Any) -> bool:
-        """Verify a Commit object's signature.
-
-        Expects commit_obj.signature to be in format: 'SIG:<key_id>:<hex_signature>'
-        """
-        if not commit_obj.signature:
+        """Check a commit's ``SIG:<key id>:<hex>`` signature."""
+        parts = (commit_obj.signature or "").split(":")
+        if len(parts) != 3 or parts[0] != "SIG":
             return False
-
-        try:
-            parts = commit_obj.signature.split(":")
-            if len(parts) != 3 or parts[0] != "SIG":
-                # Legacy mocked signature or unknown format
-                return False
-            key_id = parts[1]
-            sig_hex = parts[2]
-
-            # Reconstruct the content to verify (without signature)
-            import copy
-            unsigned = copy.copy(commit_obj)
-            unsigned.signature = None
-            data = unsigned.serialize_content()
-            return self.verify(data, sig_hex, key_id)
-        except Exception:
-            return False
+        import copy
+        unsigned = copy.copy(commit_obj)
+        unsigned.signature = None
+        return self.verify(unsigned.serialize_content(), parts[2], parts[1])
 
 
-# ── GOD MODE: Merkle Audit Chain ─────────────────────────────────────
+def verify_peer_commit(commit_obj: Any, key_manager: KeyManager) -> bool:
+    """Commits from peers count only with a valid signature by a known key."""
+    return CommitSigner(key_manager).verify_commit(commit_obj)
 
 
-class MerkleAuditChain:
-    """Builds and verifies SHA-256 hash chains over log entries.
-
-    Each entry's hash = SHA-256(prev_hash + serialized_entry_without_hashes).
-    """
-
-    @staticmethod
-    def compute_entry_hash(entry_data: str, prev_hash: str = "") -> str:
-        """Compute SHA-256 hash for an entry in the chain."""
-        payload = f"{prev_hash}|{entry_data}"
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-    @staticmethod
-    def verify_chain(entries: List[Dict[str, Any]]) -> Tuple[bool, int]:
-        """Verify the integrity of a Merkle chain.
-
-        Args:
-            entries: List of dicts with 'entry_hash' and 'prev_hash' fields.
-
-        Returns:
-            Tuple of (is_valid, first_invalid_index).
-            If valid, returns (True, -1).
-        """
-        prev_hash = ""
-        for i, entry in enumerate(entries):
-            entry_hash = entry.get("entry_hash", "")
-            expected_prev = entry.get("prev_hash", "")
-
-            if not entry_hash:
-                return False, i # Reject entries missing hashes (Hardening)
-
-            if expected_prev != prev_hash:
-                return False, i
-
-            # Reconstruct entry data without hash fields
-            data_dict = {k: v for k, v in entry.items()
-                         if k not in ("entry_hash", "prev_hash")}
-            entry_data = json.dumps(data_dict, sort_keys=True)
-            computed = MerkleAuditChain.compute_entry_hash(entry_data, prev_hash)
-
-            if computed != entry_hash:
-                return False, i
-
-            prev_hash = entry_hash
-
-        return True, -1
-
-
-# ── GOD MODE: Sandbox Execution ─────────────────────────────────────
-
+# ── Isolated script runs ─────────────────────────────────────────────
 
 @dataclass
 class SandboxResult:
-    """Result of a sandboxed script execution."""
     exit_code: int
     stdout: str
     stderr: str
     duration: float
-    operations_log: List[str]
-    restricted_writes_blocked: int = 0
+    operations_log: List[str] = field(default_factory=list)
     timed_out: bool = False
 
 
 class SandboxRunner:
-    """Executes scripts in a restricted subprocess environment.
+    """Runs a Python script with a minimal environment and a time limit.
 
-    Restrictions:
-    - Filesystem writes restricted to allowlisted paths only
-    - Configurable timeout
-    - All operations logged
-    - Environment isolation (clean env with minimal vars)
+    The script gets an empty working directory, a system-only ``PATH`` and
+    none of your environment variables (tokens, for example). This avoids
+    accidents, but it is **not** a security boundary: the script runs as you
+    and can read and write all your files. Do not run untrusted code with it.
     """
 
     DEFAULT_TIMEOUT = 30  # seconds
 
-    def __init__(self, dg_dir: Path, allowed_write_paths: Optional[List[Path]] = None):
+    def __init__(self, dg_dir: Path):
         self.dg_dir = dg_dir
-        self.allowed_write_paths = allowed_write_paths or [
-            dg_dir / "wal",
-            dg_dir / "tmp",
-        ]
         self.operations_log: List[str] = []
 
-    def _log(self, message: str):
-        entry = f"[{time.time():.3f}] {message}"
-        self.operations_log.append(entry)
+    def _log(self, message: str) -> None:
+        self.operations_log.append(f"[{time.time():.3f}] {message}")
 
-    def _build_env(self) -> Dict[str, str]:
-        """Build a restricted environment for the subprocess."""
-        env = {}
-        # Define a minimal, safe PATH
+    @staticmethod
+    def _environment() -> Dict[str, str]:
         if os.name == "nt":
-            # On Windows, include basic system directories
-            system_root = os.environ.get("SystemRoot", "C:\\Windows")
-            safe_path = [
-                os.path.join(system_root, "System32"),
-                os.path.join(system_root),
-                os.path.join(system_root, "System32\\Wbem"),
-            ]
-            env["PATH"] = os.pathsep.join(safe_path)
-            env["SYSTEMROOT"] = system_root
+            root = os.environ.get("SystemRoot", "C:\\Windows")
+            env = {"PATH": os.pathsep.join([os.path.join(root, "System32"), root]), "SYSTEMROOT": root}
         else:
-            # On Unix, use standard binary paths
-            env["PATH"] = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-
-        # Only pass through essential variables — NOT PYTHONPATH (security risk)
-        for var in ("TEMP", "TMP", "HOME"):
-            if var in os.environ:
-                env[var] = os.environ[var]
-
-        # Set sandbox markers
+            env = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
+        env.update({name: os.environ[name] for name in ("TEMP", "TMP", "TMPDIR") if name in os.environ})
         env["DEEP_SANDBOX"] = "1"
-        env["DEEP_SANDBOX_ALLOWED_PATHS"] = os.pathsep.join(
-            str(p) for p in self.allowed_write_paths
-        )
         return env
 
-    def _validate_script_path(self, script_path: Path) -> bool:
-        """Ensure the script exists and is within safe bounds."""
-        if not script_path.exists():
-            self._log(f"BLOCKED: Script not found: {script_path}")
-            return False
-        if not script_path.is_file():
-            self._log(f"BLOCKED: Not a file: {script_path}")
-            return False
-        return True
-
-    def run(self, script_path: Path, args: Optional[List[str]] = None,
-            timeout: Optional[int] = None, cwd: Optional[Path] = None) -> SandboxResult:
-        """Execute a script in the sandbox.
-
-        Args:
-            script_path: Path to the script to execute.
-            args: Optional arguments to pass.
-            timeout: Timeout in seconds (default: 30).
-            cwd: Working directory (default: temp dir).
-
-        Returns:
-            SandboxResult with execution details.
-        """
+    def run(self, script_path: Path, args: Optional[List[str]] = None, timeout: Optional[float] = None,
+            cwd: Optional[Path] = None) -> SandboxResult:
+        """Run a script; without ``cwd``, in a temporary directory."""
         self.operations_log = []
         timeout = timeout or self.DEFAULT_TIMEOUT
-        blocked_writes = 0
+        self._log(f"SANDBOX START: {script_path} (timeout {timeout}s)")
+        if not script_path.is_file():
+            self._log(f"Script not found: {script_path}")
+            return SandboxResult(1, "", f"Script not found: {script_path}", 0.0, self.operations_log)
 
-        self._log(f"SANDBOX START: {script_path}")
-        self._log(f"Allowed write paths: {[str(p) for p in self.allowed_write_paths]}")
-        self._log(f"Timeout: {timeout}s")
-
-        if not self._validate_script_path(script_path):
-            return SandboxResult(
-                exit_code=1,
-                stdout="",
-                stderr=f"Script not found or invalid: {script_path}",
-                duration=0.0,
-                operations_log=self.operations_log,
-            )
-
-        # Use a temp dir as working directory if none specified
-        if cwd is None:
-            sandbox_cwd = Path(tempfile.mkdtemp(prefix="deep_sandbox_"))
-        else:
-            sandbox_cwd = cwd
-
-        env = self._build_env()
-        cmd = [sys.executable, str(script_path)]
-        if args:
-            cmd.extend(args)
-
-        self._log(f"EXEC: {' '.join(cmd)}")
-        self._log(f"CWD: {sandbox_cwd}")
-
-        start_time = time.time()
-        timed_out = False
-
+        temporary = None if cwd else tempfile.mkdtemp(prefix="deep_sandbox_")
+        command = [sys.executable, str(script_path), *(args or [])]
+        self._log(f"EXEC: {command}")
+        start, timed_out = time.perf_counter(), False
         try:
-            result = subprocess.run(
-                cmd,
-                cwd=str(sandbox_cwd),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            exit_code = result.returncode
-            stdout = result.stdout
-            stderr = result.stderr
+            done = subprocess.run(command, cwd=str(cwd or temporary), env=self._environment(),
+                                  capture_output=True, text=True, errors="replace", timeout=timeout)
+            exit_code, stdout, stderr = done.returncode, done.stdout, done.stderr
         except subprocess.TimeoutExpired:
-            timed_out = True
-            exit_code = -1
-            stdout = ""
-            stderr = f"Sandbox timeout: script exceeded {timeout}s limit"
-            self._log(f"TIMEOUT: Script killed after {timeout}s")
-        except Exception as e:
-            exit_code = -1
-            stdout = ""
-            stderr = str(e)
-            self._log(f"ERROR: {e}")
-
-        duration = time.time() - start_time
-
-        # Check for unauthorized writes
-        if sandbox_cwd.exists():
-            for item in sandbox_cwd.rglob("*"):
-                if item.is_file():
-                    is_allowed = any(
-                        str(item).startswith(str(ap)) for ap in self.allowed_write_paths
-                    )
-                    if not is_allowed:
-                        self._log(f"WRITE_DETECTED: {item} (sandbox-local, contained)")
-
+            timed_out, exit_code, stdout = True, -1, ""
+            stderr = f"Timeout: script exceeded {timeout}s limit"
+        finally:
+            if temporary:
+                shutil.rmtree(temporary, ignore_errors=True)
+        duration = time.perf_counter() - start
         self._log(f"SANDBOX END: exit_code={exit_code} duration={duration:.3f}s")
-
-        return SandboxResult(
-            exit_code=exit_code,
-            stdout=stdout,
-            stderr=stderr,
-            duration=duration,
-            operations_log=self.operations_log,
-            restricted_writes_blocked=blocked_writes,
-            timed_out=timed_out,
-        )
-
-
-# ── GOD MODE: P2P Commit Verification ───────────────────────────────
-
-
-def verify_peer_commit(commit_obj: Any, key_manager: KeyManager) -> bool:
-    """Verify a commit received from a P2P peer.
-
-    Zero-Trust: Only commits with valid, non-revoked signatures are accepted.
-    Returns False for unsigned commits or commits with revoked/unknown keys.
-    """
-    signer = CommitSigner(key_manager)
-    return signer.verify_commit(commit_obj)
+        return SandboxResult(exit_code, stdout, stderr, duration, self.operations_log, timed_out)

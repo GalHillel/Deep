@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict
+
+from deep.utils.utils import AtomicWriter
 
 ROLES = {
     "owner": ["read", "write", "admin"],
@@ -31,13 +33,13 @@ class AccessManager:
         if not self.perm_path.exists():
             return
         try:
-            self._perms = json.loads(self.perm_path.read_text())
+            self._perms = json.loads(self.perm_path.read_text(encoding="utf-8"))
         except Exception:
             pass
 
     def _save(self):
-        with open(self.perm_path, "w") as f:
-            json.dump(self._perms, f, indent=2)
+        with AtomicWriter(self.perm_path, mode="w") as aw:
+            aw.write(json.dumps(self._perms, indent=2))
 
     def set_permission(self, username: str, role: str):
         if role not in ROLES:

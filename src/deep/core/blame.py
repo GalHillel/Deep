@@ -1,21 +1,24 @@
 """
 deep.core.blame
-~~~~~~~~~~~~~~~~~~~
-Line-level attribution (blame) engine.
+~~~~~~~~~~~~~~~
 
-Calculates which commit and author last modified each line of a file 
-by traversing history and analyzing diffs.
+Finds the commit that last changed each line of a file.
+
+Every line starts out blamed on the newest commit. A line that is already
+in a parent's version is passed on to that parent; what no parent has was
+written by the commit itself.
 """
 
 from __future__ import annotations
 
+import heapq
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from deep.storage.objects import read_object, Commit, Blob
+from deep.core.linediff import matching_blocks, split_lines
 from deep.core.refs import resolve_head
-from deep.core.diff import diff_lines
+from deep.storage.objects import Commit, Tree, read_object
 
 
 @dataclass
@@ -27,149 +30,77 @@ class BlameHunk:
     num_lines: int
 
 
+def _find_blob(objects_dir: Path, tree_sha: str, path: str) -> Optional[str]:
+    """Blob of one path; only the trees on the way to it are read."""
+    sha = tree_sha
+    for part in path.split("/"):
+        tree = read_object(objects_dir, sha)
+        if not isinstance(tree, Tree):
+            return None
+        entry = next((e for e in tree.entries if e.name == part), None)
+        if entry is None:
+            return None
+        sha = entry.sha
+    return sha
+
+
+def file_at(objects_dir: Path, commit: Commit, path: str) -> Optional[bytes]:
+    """Content of one file at a commit, or None if it is not there."""
+    sha = _find_blob(objects_dir, commit.tree_sha, path)
+    if sha is None:
+        return None
+    blob = read_object(objects_dir, sha)
+    return None if isinstance(blob, Tree) else blob.data
+
+
 def get_blame(dg_dir: Path, rel_path: str, commit_sha: str = "") -> List[BlameHunk]:
-    """Return line-of-origin attribution for a file at a specific commit."""
-    if not commit_sha:
-        commit_sha = resolve_head(dg_dir)
-    if not commit_sha:
+    """Line origins of a file at a commit; empty if the commit lacks the file."""
+    objects_dir = dg_dir / "objects"
+    start = commit_sha or resolve_head(dg_dir)
+    if not start:
+        return []
+    commit = read_object(objects_dir, start)
+    data = file_at(objects_dir, commit, rel_path) if isinstance(commit, Commit) else None
+    if data is None:
         return []
 
-    # 1. Get the current content of the file at commit_sha
-    try:
-        commit = read_object(dg_dir / "objects", commit_sha)
-        if not isinstance(commit, Commit):
-            return []
-        
-        from deep.web.dashboard import _tree_entries_flat
-        entries = _tree_entries_flat(dg_dir / "objects", commit.tree_sha)
-        blob_sha = entries.get(rel_path)
-        if not blob_sha:
-            return []
-            
-        obj = read_object(dg_dir / "objects", blob_sha)
-        if not isinstance(obj, Blob):
-            return []
-        
-        lines = obj.data.decode("utf-8", errors="replace").splitlines()
-    except Exception:
-        return []
-
-    # Initialize attribution: all lines attributed to current commit
-    # (We will push attribution back as we find older versions)
-    attribution = [commit_sha] * len(lines)
-    
-    # 2. Traverse back in history
-    # For a simple implementation, we'll just check common parents
-    # and see if the line existed there.
-    # In a full implementation, we'd use a more robust "moving lines" algorithm.
-    
-    # Simplified approach: for each line, find the earliest commit where 
-    # the file content was the same at that line.
-    
-    queue = [(commit_sha, lines)]
-    visited = {commit_sha}
-    
+    versions = {start: split_lines(data)}
+    owners: List[str] = [start] * len(versions[start])
+    # Per commit: its line number -> line numbers in the version asked for.
+    pending: Dict[str, Dict[int, List[int]]] = {start: {i: [i] for i in range(len(owners))}}
+    queue = [(-commit.timestamp, start)]
     while queue:
-        curr_sha, curr_lines = queue.pop(0)
-        curr_commit = read_object(dg_dir / "objects", curr_sha)
-        
-        for p_sha in curr_commit.parent_shas:
-            if p_sha in visited:
-                continue
-            visited.add(p_sha)
-            
-            p_commit = read_object(dg_dir / "objects", p_sha)
-            p_entries = _tree_entries_flat(dg_dir / "objects", p_commit.tree_sha)
-            p_blob_sha = p_entries.get(rel_path)
-            
-            if not p_blob_sha:
-                continue # File didn't exist in parent
-                
-            p_obj = read_object(dg_dir / "objects", p_blob_sha)
-            p_lines = p_obj.data.decode("utf-8", errors="replace").splitlines()
-            
-            # Simple line-by-line comparison
-            # If line i in curr_lines is the same as line j in p_lines, 
-            # we *could* attribute it to p_sha or older.
-            # But we need to maintain indices. 
-            # We'll use a very basic heuristic: if lines are identical, p_sha is the new owner.
-            
-            import difflib
-            s = difflib.SequenceMatcher(None, p_lines, curr_lines)
-            for tag, i1, i2, j1, j2 in s.get_opcodes():
-                if tag == 'equal':
-                    # Lines j1:j2 in curr_lines are the same as i1:i2 in p_lines
-                    # Any line in j1:j2 currently attributed to curr_sha 
-                    # can be pushed back to p_sha.
-                    for idx in range(j1, j2):
-                        if attribution[idx] == curr_sha:
-                            attribution[idx] = p_sha
-            
-            queue.append((p_sha, p_lines))
+        _, sha = heapq.heappop(queue)
+        open_lines = pending.pop(sha, {})
+        if not open_lines:
+            continue
+        lines = versions[sha]
+        for parent_sha in read_object(objects_dir, sha).parent_shas:
+            parent = read_object(objects_dir, parent_sha)
+            if parent_sha not in versions:
+                parent_data = file_at(objects_dir, parent, rel_path)
+                if parent_data is None:
+                    continue
+                versions[parent_sha] = split_lines(parent_data)
+            passed: Dict[int, List[int]] = {}
+            for old, new, size in matching_blocks(versions[parent_sha], lines):
+                for k in range(size):
+                    if new + k in open_lines:
+                        passed[old + k] = open_lines.pop(new + k)
+            if passed:
+                waiting = pending.setdefault(parent_sha, {})
+                for line, finals in passed.items():
+                    waiting.setdefault(line, []).extend(finals)
+                heapq.heappush(queue, (-parent.timestamp, parent_sha))
+        for finals in open_lines.values():
+            for line in finals:
+                owners[line] = sha
 
-    # 3. Group into hunks
-    hunks = []
-    if not attribution:
-        return []
-        
-    curr_sha = attribution[0]
-    start = 1
-    for i, sha in enumerate(attribution):
-        if sha != curr_sha:
-            # Commit info for previous hunk
-            c = read_object(dg_dir / "objects", curr_sha)
-            hunks.append(BlameHunk(curr_sha, c.author, c.timestamp, start, i + 1 - start))
-            curr_sha = sha
-            start = i + 1
-            
-    # Final hunk
-    c = read_object(dg_dir / "objects", curr_sha)
-    hunks.append(BlameHunk(curr_sha, c.author, c.timestamp, start, len(attribution) + 1 - start))
-    
+    hunks: List[BlameHunk] = []
+    for number, sha in enumerate(owners, 1):
+        if hunks and hunks[-1].commit_sha == sha:
+            hunks[-1].num_lines += 1
+        else:
+            owner = read_object(objects_dir, sha)
+            hunks.append(BlameHunk(sha, owner.author, owner.timestamp, number, 1))
     return hunks
-
-
-def semantic_blame(dg_dir: Path, rel_path: str, commit_sha: str = "") -> dict[str, str]:
-    """Map function/class names to their last modifying commit author."""
-    hunks = get_blame(dg_dir, rel_path, commit_sha)
-    if not hunks:
-        return {}
-        
-    # Get file content to find boundaries
-    from deep.storage.objects import read_object, Commit, Blob
-    if not commit_sha:
-        from deep.core.refs import resolve_head
-        commit_sha = resolve_head(dg_dir)
-    
-    commit = read_object(dg_dir / "objects", commit_sha)
-    from deep.web.dashboard import _tree_entries_flat
-    entries = _tree_entries_flat(dg_dir / "objects", commit.tree_sha)
-    blob_sha = entries.get(rel_path)
-    if not blob_sha: return {}
-    
-    obj = read_object(dg_dir / "objects", blob_sha)
-    lines = obj.data.decode("utf-8", errors="replace").splitlines()
-    
-    import re
-    # Simple Python/JS boundary detection
-    pattern = re.compile(r"^(def |class |async def |function )([\w\d_]+)")
-    
-    symbol_authors = {}
-    current_symbol = None
-    
-    # Map line number to author
-    line_authors = {}
-    for h in hunks:
-        for i in range(h.start_line, h.start_line + h.num_lines):
-            line_authors[i] = h.author
-
-    for i, line in enumerate(lines, 1):
-        match = pattern.match(line.strip())
-        if match:
-            current_symbol = match.group(2)
-        
-        if current_symbol:
-            # Attribution for the symbol
-            symbol_authors[current_symbol] = line_authors.get(i, "unknown")
-            
-    return symbol_authors

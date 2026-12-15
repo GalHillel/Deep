@@ -1,236 +1,169 @@
 """
 deep.core.status
-~~~~~~~~~~~~~~~~~~~~~
-Status engine — compares HEAD tree, DeepIndex, and Working Directory.
+~~~~~~~~~~~~~~~~
 
-Returns structured information about which files are:
-- **Staged** (in DeepIndex, different from HEAD tree)
-- **Modified** (in working dir, different from DeepIndex)
-- **Deleted** (in DeepIndex but missing from working dir)
-- **Untracked** (in working dir but not in DeepIndex)
+Compares three states of the project: the last commit, the index and the
+working directory.
+
+- **Staged**: the index differs from the last commit.
+- **Modified** / **Deleted**: the working directory differs from the index.
+- **Untracked**: not in the index and not ignored.
+- **Conflicted**: a merge left the file for the user to resolve.
+
+Files whose size and modification time are unchanged since they were staged
+are not read again. The exception is a file modified about when the index was
+written ("racily clean"): its time stamp proves nothing, so it is hashed.
 """
 
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional, Set, Any, cast, List
-import sys
-from deep.core.ignore import IgnoreEngine # type: ignore
-from deep.storage.index import read_index, DeepIndex # type: ignore
-from deep.storage.objects import Blob, Commit, Tree, read_object # type: ignore
-from deep.core.refs import resolve_head # type: ignore
-from deep.core.constants import DEEP_DIR # type: ignore
-from deep.utils.utils import hash_bytes # type: ignore
-from deep.utils.logger import get_logger
+from typing import Dict, List, Optional, Set
 
-logger = get_logger("deep.core.status")
+from deep.core.constants import DEEP_DIR
+from deep.core.ignore import IgnoreEngine
+from deep.core.refs import resolve_head
+from deep.core.worktree import commit_files, entry_matches
+from deep.storage.index import DeepIndex, read_index
 
 
 @dataclass
 class StatusResult:
     """Structured result from the status engine."""
-    staged_new: list[str] = field(default_factory=list)
-    staged_modified: list[str] = field(default_factory=list)
-    staged_deleted: list[str] = field(default_factory=list)
-    modified: list[str] = field(default_factory=list)
-    deleted: list[str] = field(default_factory=list)
-    untracked: list[str] = field(default_factory=list)
-    
+    staged_new: List[str] = field(default_factory=list)
+    staged_modified: List[str] = field(default_factory=list)
+    staged_deleted: List[str] = field(default_factory=list)
+    modified: List[str] = field(default_factory=list)
+    deleted: List[str] = field(default_factory=list)
+    untracked: List[str] = field(default_factory=list)
+    conflicted: List[str] = field(default_factory=list)
+
     # Remote tracking metrics
     ahead_count: int = 0
     behind_count: int = 0
     remote: Optional[str] = None
     remote_branch: Optional[str] = None
 
+    @property
+    def has_staged(self) -> bool:
+        return bool(self.staged_new or self.staged_modified or self.staged_deleted)
 
-def _collect_all_tree_entries(objects_dir: Path, tree_sha: str, prefix: str = "") -> Dict[str, str]:
-    """Recursively collect all {rel_path: sha} entries from a tree."""
-    entries = {}
-    tree = read_object(objects_dir, tree_sha)
-    if not isinstance(tree, Tree):
-        return {}
-    
-    for entry in tree.entries:
-        rel_path = f"{prefix}/{entry.name}" if prefix else entry.name
-        if entry.mode == "40000": # Directory
-            entries.update(_collect_all_tree_entries(objects_dir, entry.sha, rel_path))
-        else:
-            entries[rel_path] = entry.sha
-    return entries
+    @property
+    def is_dirty(self) -> bool:
+        """Whether tracked files have uncommitted changes."""
+        return bool(self.has_staged or self.modified or self.deleted or self.conflicted)
 
 
-def _get_head_tree_entries(dg_dir: Path) -> Dict[str, str]:
-    """Return a dict mapping ``{name: blob_sha}`` from the HEAD commit's tree (recursive)."""
-    head_sha = resolve_head(dg_dir)
-    if head_sha is None:
-        return {}
-    objects_dir = dg_dir / "objects"
-    commit = read_object(objects_dir, head_sha)
-    if not isinstance(commit, Commit):
-        return {}
-    return _collect_all_tree_entries(objects_dir, commit.tree_sha)
+def list_working_files(repo_root: Path, ignore: Optional[IgnoreEngine] = None,
+                       tracked: Optional[Set[str]] = None, start: str = "",
+                       nested: Optional[List[str]] = None) -> List[str]:
+    """Files in the working directory, as paths relative to its root.
 
-
-def _walk_working_dir(repo_root: Path) -> Set[str]:
-    """Return a set of relative POSIX paths for every file in the working tree.
-
-    Skips the ``.deep`` directory.
+    Leaves out repository metadata, nested repositories and, with ``ignore``,
+    ignored files that are not in ``tracked``. The nested repositories are
+    appended to ``nested``.
     """
-    files: set[str] = set()
-    for dirpath, dirnames, filenames in os.walk(repo_root):
-        # Skip internal directories
-        dirnames[:] = [
-            d for d in dirnames
-            if d != DEEP_DIR and d != ".git"
-        ]
-        for fname in filenames:
-            full = Path(dirpath) / fname
-            rel = full.relative_to(repo_root).as_posix()
-            files.add(rel)
+    files: List[str] = []
+    stack = [start]
+    while stack:
+        base = stack.pop()
+        try:
+            with os.scandir(repo_root / base if base else repo_root) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if name in (DEEP_DIR, ".git"):
+                continue
+            path = f"{base}/{name}" if base else name
+            if entry.is_dir(follow_symlinks=False):
+                if ignore is not None and ignore.is_ignored(path, is_dir=True):
+                    continue
+                if (os.path.isdir(os.path.join(entry.path, DEEP_DIR))
+                        or os.path.exists(os.path.join(entry.path, ".git"))):
+                    if nested is not None:
+                        nested.append(path)
+                    continue
+                stack.append(path)
+            elif (ignore is None or (tracked is not None and path in tracked)
+                  or not ignore.is_ignored(path)):
+                files.append(path)
     return files
 
 
-def _blob_sha_for_file(file_path: Path) -> str:
-    """Compute the blob SHA for a file's current on-disk content."""
-    data = file_path.read_bytes()
-    blob = Blob(data=data)
-    return blob.sha
+def _changed_entries(repo_root: Path, index: DeepIndex) -> "tuple[List[str], List[str]]":
+    """Tracked files that are modified or missing on disk."""
+    def check(item):
+        path, entry = item
+        try:
+            if entry_matches(repo_root, path, entry, index):
+                return None
+            return path, os.path.lexists(repo_root / path)
+        except OSError:
+            return path, True  # unreadable: report it instead of hiding it
 
-
-from concurrent.futures import ThreadPoolExecutor
-
-def _check_file_status(repo_root: Path, path: str, index_sha: str, index_mtime_ns: int, index_size: int) -> tuple[str, bool]:
-    """Check if a file is modified. Returns (path, is_modified)."""
-    full_path = repo_root / path
-    if not full_path.exists():
-        return path, True 
-        
-    try:
-        stat = full_path.stat()
-        # Optimization: Skip hashing if mtime and size haven't changed
-        if stat.st_mtime_ns == index_mtime_ns and stat.st_size == index_size:
-            return path, False
-        
-        # Hash check
-        wd_sha = _blob_sha_for_file(full_path)
-        return path, wd_sha != index_sha
-    except (FileNotFoundError, PermissionError):
-        return path, True
+    items = [(p, e) for p, e in index.entries.items() if not e.skip_worktree and not e.conflicted]
+    if len(items) < 200:
+        results = list(map(check, items))
+    else:
+        with ThreadPoolExecutor(max_workers=min(os.cpu_count() or 4, 16)) as pool:
+            results = list(pool.map(check, items, chunksize=64))
+    found = [r for r in results if r]
+    return sorted(p for p, exists in found if exists), sorted(p for p, exists in found if not exists)
 
 
 def compute_status(repo_root: Path, index: Optional[DeepIndex] = None) -> StatusResult:
-    """Compute the full repository status concurrently.
-    
-    If *index* is provided, it is used directly without further locking.
-    Otherwise, the index is read from disk with an exclusive lock.
+    """Compute the full repository status.
+
+    Pass ``index`` if the caller holds the index lock.
     """
     dg_dir = repo_root / DEEP_DIR
     result = StatusResult()
-
-    # 1. HEAD tree
-    head_entries = _get_head_tree_entries(dg_dir)
-
-    # 2. DeepIndex
     if index is None:
         index = read_index(dg_dir)
-    
-    # 3. Working dir
-    working_files = _walk_working_dir(repo_root)
 
-    all_paths = set(head_entries) | set(index.entries.keys()) | working_files
-    ignore_engine = IgnoreEngine(repo_root)
-
-    # Prepare parallel checks for Unstaged changes (Working dir vs DeepIndex)
-    to_check = []
-    for path in all_paths:
-        if path in index.entries and path in working_files:
-            entry = index.entries[path]
-            to_check.append((path, entry.content_hash, entry.mtime_ns, entry.size))
-
-    modified_paths = set()
-    if to_check:
-        max_workers = min(os.cpu_count() or 4, len(to_check))
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [cast(Any, executor).submit(_check_file_status, repo_root, *args) for args in to_check] # type: ignore
-            for f in futures:
-                path, is_mod = f.result()
-                if is_mod:
-                    logger.debug(f"File modified: {path}")
-                    modified_paths.add(path)
-
-    for path in sorted(all_paths):
-        in_head = path in head_entries
-        in_index = path in index.entries
-        in_wd = path in working_files
-
-        # --- Staged changes (DeepIndex vs HEAD) ---
-        if in_index and not in_head:
-            logger.debug(f"Staged new: {path}")
+    head = commit_files(dg_dir / "objects", resolve_head(dg_dir))
+    for path, entry in sorted(index.entries.items()):
+        if entry.conflicted:
+            result.conflicted.append(path)
+        elif path not in head:
             result.staged_new.append(path)
-        elif in_index and in_head and index.entries[path].content_hash != head_entries[path]:
-            logger.debug(f"Staged modified: {path}")
+        elif head[path] != (entry.mode, entry.content_hash):
             result.staged_modified.append(path)
-        elif not in_index and in_head:
-            logger.debug(f"Staged deleted: {path}")
-            result.staged_deleted.append(path)
+    result.staged_deleted = sorted(head.keys() - index.entries.keys())
 
-        # --- Unstaged changes (Working dir vs DeepIndex) ---
-        if in_index and in_wd:
-            if path in modified_paths:
-                result.modified.append(path)
-        elif in_index and not in_wd:
-            if not index.entries[path].skip_worktree:
-                logger.debug(f"File deleted: {path}")
-                result.deleted.append(path)
+    result.modified, result.deleted = _changed_entries(repo_root, index)
+    ignore = IgnoreEngine(repo_root)
+    result.untracked = sorted(p for p in list_working_files(repo_root, ignore) if p not in index.entries)
 
-        # --- Untracked ---
-        if in_wd and not in_index:
-            if not ignore_engine.is_ignored(path):
-                result.untracked.append(path)
-
-    # 4. Ahead/Behind metrics
-    from deep.core.config import Config # type: ignore
-    from deep.core.refs import get_current_branch, get_remote_ref, find_merge_base, log_history # type: ignore
-    
-    branch = get_current_branch(dg_dir)
-    if branch:
-        config = Config(repo_root)
-        remote = config.get(f"branch.{branch}.remote")
-        merge_ref = config.get(f"branch.{branch}.merge") # e.g. refs/heads/main
-        
-        if remote and merge_ref:
-            remote_branch = merge_ref.rsplit("/", 1)[-1]
-            remote_sha = get_remote_ref(dg_dir, remote, remote_branch)
-            local_sha = resolve_head(dg_dir)
-            
-            if local_sha and remote_sha:
-                result.remote = remote
-                result.remote_branch = remote_branch
-                
-                if local_sha == remote_sha:
-                    result.ahead_count = 0
-                    result.behind_count = 0
-                else:
-                    base = find_merge_base(dg_dir, local_sha, remote_sha)
-                    if base:
-                        # Ahead = count(base..local)
-                        ahead = log_history(dg_dir, local_sha)
-                        try:
-                            idx = ahead.index(base)
-                            result.ahead_count = idx
-                        except ValueError:
-                            pass # Should not happen if base is ancestor
-                            
-                        # Behind = count(base..remote)
-                        # We would need the remote's history objects to be exact, 
-                        # but we can estimate or use what we have in objects/
-                        behind = log_history(dg_dir, remote_sha)
-                        try:
-                            idx = behind.index(base)
-                            result.behind_count = idx
-                        except ValueError:
-                            pass
-
+    _compare_with_upstream(repo_root, dg_dir, result)
     return result
+
+
+def _compare_with_upstream(repo_root: Path, dg_dir: Path, result: StatusResult) -> None:
+    from deep.core.config import Config
+    from deep.core.dag import CommitDag
+    from deep.core.refs import get_current_branch, get_remote_ref
+
+    branch = get_current_branch(dg_dir)
+    if not branch:
+        return
+    config = Config(repo_root)
+    remote = config.get(f"branch.{branch}.remote")
+    merge_ref = config.get(f"branch.{branch}.merge") or ""
+    if not remote or not merge_ref:
+        return
+    remote_branch = merge_ref[len("refs/heads/"):] if merge_ref.startswith("refs/heads/") else merge_ref
+    local_sha, remote_sha = resolve_head(dg_dir), get_remote_ref(dg_dir, remote, remote_branch)
+    if local_sha and remote_sha:
+        result.remote, result.remote_branch = remote, remote_branch
+        result.ahead_count, result.behind_count = CommitDag(dg_dir).ahead_behind(local_sha, remote_sha)
+
+
+def _get_head_tree_entries(dg_dir: Path) -> Dict[str, str]:
+    """``{path: blob ID}`` of the last commit."""
+    return {p: sha for p, (_, sha) in commit_files(dg_dir / "objects", resolve_head(dg_dir)).items()}

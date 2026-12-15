@@ -12,24 +12,19 @@ and consistent storage engine. All sensitive file writes should use
 from __future__ import annotations
 
 import hashlib
-import json
 import os
-import shutil
 import sys
 import tempfile
 import time
 import unicodedata
 import re
 from pathlib import Path
-from typing import List, Optional, Union, IO, Any, TYPE_CHECKING, cast, Tuple
+from typing import Optional, Union, IO, Any, TYPE_CHECKING, cast
+
+from deep.core.errors import DeepError  # noqa: F401  (re-exported)
 
 if TYPE_CHECKING:
     from deep.core.locks import BaseLock # type: ignore[import]
-
-
-class DeepError(Exception):
-    """Base exception for all Deep errors."""
-    pass
 
 
 def hash_bytes(data: bytes) -> str:
@@ -86,7 +81,7 @@ class AtomicWriter:
             
             flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, 'O_BINARY', 0)
             self._fd = os.open(self.target, flags)
-            self._file = os.fdopen(self._fd, self.mode, encoding="utf-8" if 'b' not in self.mode else None)
+            self._file = os.fdopen(self._fd, self.mode, **({} if "b" in self.mode else {"encoding": "utf-8", "newline": "\n"}))
             return self
 
         fd, tmp_name = tempfile.mkstemp(
@@ -95,7 +90,10 @@ class AtomicWriter:
         )
         self._fd = fd
         self._tmp_path = Path(tmp_name)
-        self._file = os.fdopen(cast(int, self._fd), self.mode)
+        if "b" in self.mode:
+            self._file = os.fdopen(fd, self.mode)
+        else:  # same bytes on every platform
+            self._file = os.fdopen(fd, self.mode, encoding="utf-8", newline="\n")
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:  # type: ignore[override]
@@ -103,7 +101,7 @@ class AtomicWriter:
             if self._file:
                 if exc_type is not None:
                     cast(Any, self._file).close() # type: ignore
-                    if self._tmp_path.exists():
+                    if self._tmp_path is not None and self._tmp_path.exists():
                         cast(Any, self._tmp_path).unlink() # type: ignore
                     return
 
@@ -127,6 +125,7 @@ class AtomicWriter:
                             # On Windows, os.replace can fail if the destination is being 
                             # read/locked by another process or if deletion is pending.
                             if i == max_retries - 1:
+                                self._tmp_path.unlink()
                                 raise
                             # Randomized exponential backoff
                             time.sleep(0.01 * (i + 1) + 0.05 * (i % 2))
