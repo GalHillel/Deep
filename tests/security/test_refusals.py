@@ -1,6 +1,7 @@
 """What must be refused: pushes without permission, unsigned fallbacks, tokens for other hosts."""
 import http.server
 import json
+import os
 import re
 import subprocess
 import sys
@@ -37,6 +38,8 @@ def served(tmp_path):
     clone = tmp_path / "clone"
     deep("clone", url, clone, cwd=tmp_path)
     (clone / "a.txt").write_text("b\n")
+    (clone / "large.bin").write_bytes(os.urandom(3_000_000))  # still being sent when the answer comes
+    deep("add", ".", cwd=clone)
     deep("commit", "-a", "-m", "second", cwd=clone)
     yield server, clone, url
     daemon.kill()

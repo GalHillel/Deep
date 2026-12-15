@@ -29,6 +29,7 @@ version may change commands or the storage format; a migration will be provided.
 - Large files could not be read in repositories that were packed by a version
   before 0.9.
 - The guard against starting Git missed commands inside a shell.
+- A push that a Deep daemon refuses shows the reason instead of "Broken pipe".
 
 ### Removed
 

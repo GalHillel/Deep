@@ -115,8 +115,7 @@ class DeepDaemon:
                     if not access.has_permission(current_user, "write"):
                         await stream.write(f"error permission denied for {current_user}".encode("utf-8"))
                         await stream.flush()
-                        # To avoid stream desync, we must close the connection on push permission error
-                        # as we don't want to consume a potentially huge packfile.
+                        await self._discard_rest(reader, writer)
                         break
                     await self.handle_push(stream, dg_dir, parts[1:])
                 
@@ -165,6 +164,22 @@ class DeepDaemon:
             except (ConnectionError, OSError, RuntimeError, asyncio.CancelledError):
                 # Ignore errors during final closure, especially if event loop is already shut down
                 pass
+
+    @staticmethod
+    async def _discard_rest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Let a refused client finish sending, so that it reads why.
+
+        Closing at once would reset the connection, and the client would see a
+        broken pipe instead of the answer.
+        """
+        try:
+            if writer.can_write_eof():
+                writer.write_eof()
+            for _ in range(4096):  # at most 256 MB, and not from a client that stalls
+                if not await asyncio.wait_for(reader.read(65536), timeout=5):
+                    break
+        except (asyncio.TimeoutError, OSError):
+            pass
 
     MAX_PACK_SIZE = 500 * 1024 * 1024 # 500MB Limit
 
