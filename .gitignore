@@ -1,123 +1,39 @@
-# === Python ===
+# Python
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-.venv
-venv/
-env/
-ENV/
 *.egg-info/
-*.egg
-.pytest_cache/
-.coverage
-.coverage.*
-htmlcov/
-.mypy_cache/
-.tox/
-
-# === DeepBridge Specific ===
-.deep/
-.deep_git/
-.deepconfig
-.deepci.yml
-.deep_logs/
-.tmp_out/
-tmp/
-sandbox/
-debug/
-test_outputs/
-local_validation/
-deep-test/
-VERSION
-
-# === IDE & OS ===
-.vscode/
-.idea/
-.spyderproject
-.spyproject
-.ropeproject
-.agents/
-.cursor/
-.DS_Store
-Thumbs.db
-
-# === Build & Dist ===
-bin/
+.venv/
+venv/
 build/
 dist/
-target/
-sdist/
-wheels/
-/site
 
-# === Miscellaneous ===
+# Tests and tools
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 *.log
-pip-log.txt
-*.manifest
-*.spec
-.ipynb_checkpoints
-.python-version
-celerybeat-schedule
-.scrapy
-instance/
-.webassets-cache
-docs/_build/
-.test_fetch/
-.env
-env.bak/
-venv.bak/
-/node_modules
-/deep-using-git
 
-**/verify_deep_git.py
-**/test_runner.py
-**/run_tests_debug.py
-**/report*.xml
-**/*_Audit.md
-**/test_err.txt
-**/collection_log.txt
-**/*.tmp
-**/*.bak
-**/*.swp
+# Deep repositories and settings
+.deep/
+.deepconfig
 
-# === Workspace ===
+# Editors, systems and local tools
+.vscode/
+.idea/
+.cursor/
+.claude/
+.claude-flow/
+.agents/
 .gemini/
-test_results_final.txt
+.swarm/
+.mcp.json
+CLAUDE.md
+skills-lock.json
+ruvector.db
+.env
 .DS_Store
 Thumbs.db
 desktop.ini
-node_modules/
-.env
-.venv/
-env/
-__pycache__/
-*.pyc
-.pytest_cache/
-.coverage
-htmlcov/
-
-# === Tests ===
-tests/e2e_cli/failures
-tests/e2e_cli/*.json
-
-tests/e2e_cli/test_run.json
-
-# === Explicit Cleanup Rules ===
-# Logs
-logs/
-logs/*
-!logs/.gitkeep
-
-# Debugging scripts
-*debug*.py
-repro_*.py
-command-help.txt
-scripts/generate_help.py
-
-# === Ignore scripts ===
-scripts/refactor_exit.py
-scripts/fix_remaining.py
-scripts/fix_mtime.py
-scripts/purge_forbidden.py
-scripts/generate_help.py
