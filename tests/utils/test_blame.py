@@ -57,7 +57,7 @@ def test_same_as_git(tmp_path, monkeypatch, capsys):
         runtime_guard.deactivate()
         return subprocess.run(["git", "-c", "user.name=A", "-c", "user.email=a@example.com",
                                "-c", "core.autocrlf=false", *args],
-                              cwd=source, check=True, capture_output=True, text=True).stdout
+                              cwd=source, check=True, capture_output=True, text=True, encoding="utf-8").stdout
 
     def commit(message, text):
         (source / "f.txt").write_bytes(text.encode())

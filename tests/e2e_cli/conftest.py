@@ -49,7 +49,7 @@ def run_deep(args, cwd=None, input=None, env=None):
     # We allow env to be None if it's already set up by a fixture
     # but for true isolation, it's better to pass it.
     cmd = ["deep"] + args
-    return subprocess.run(cmd, cwd=cwd, input=input, env=env, capture_output=True, text=True, timeout=300)
+    return subprocess.run(cmd, cwd=cwd, input=input, env=env, capture_output=True, text=True, encoding="utf-8", timeout=300)
 
 
 @pytest.fixture
@@ -74,7 +74,7 @@ def repo_factory(tmp_path, request, isolated_env):
             env=isolated_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True
+            text=True, encoding="utf-8"
         )
         spawned_processes.append(p)
         return p

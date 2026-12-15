@@ -64,7 +64,7 @@ def test_doctor_after_stress(stress_repo):
     subprocess.run([sys.executable, "-m", "deep.cli.main", "commit", "-m", "x"], cwd=repo, env=env, check=True)
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "doctor"],
-        cwd=repo, env=env, capture_output=True, text=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8"
     )
     assert result.returncode == 0
 

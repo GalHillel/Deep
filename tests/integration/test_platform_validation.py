@@ -10,7 +10,7 @@ from contextlib import contextmanager
 
 def run_deep(args, cwd=None, input=None):
     cmd = [sys.executable, "-m", "deep.cli.main"] + args
-    result = subprocess.run(cmd, cwd=cwd, input=input, capture_output=True, text=True)
+    result = subprocess.run(cmd, cwd=cwd, input=input, capture_output=True, text=True, encoding="utf-8")
     return result
 
 def run_scenarios(test_dir: Path):

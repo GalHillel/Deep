@@ -8,7 +8,7 @@ def run_deep(repo_dir, args):
         ["deep"] + args,
         cwd=repo_dir,
         capture_output=True,
-        text=True
+        text=True, encoding="utf-8"
     )
     return result
 

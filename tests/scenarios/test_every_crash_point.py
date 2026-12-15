@@ -38,7 +38,7 @@ def files(root):
 
 
 def deep(root, *args):
-    result = subprocess.run([sys.executable, "-m", "deep", *args], cwd=root, capture_output=True, text=True)
+    result = subprocess.run([sys.executable, "-m", "deep", *args], cwd=root, capture_output=True, text=True, encoding="utf-8")
     assert result.returncode == 0, (args, result.stdout, result.stderr)
     return result.stdout
 
@@ -94,7 +94,7 @@ def test_every_crash_point(tmp_path, monkeypatch, command):
         work = tmp_path / f"work{point}"
         shutil.copytree(origin, work)
         crashed = subprocess.run([sys.executable, "-c", CRASHING_DEEP, str(point), *command],
-                                 cwd=work, capture_output=True, text=True)
+                                 cwd=work, capture_output=True, text=True, encoding="utf-8")
         assert deep(work, "status", "--porcelain") == "", (point, crashed.stderr)
         state = files(work)
         assert state in (before, after), point

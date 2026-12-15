@@ -282,7 +282,7 @@ class TestRuntimeGuard:
         # This should NOT raise
         result = subprocess.run(
             [sys.executable, "-c", "print('hello')"],
-            capture_output=True, text=True
+            capture_output=True, text=True, encoding="utf-8"
         )
         assert result.returncode == 0
 

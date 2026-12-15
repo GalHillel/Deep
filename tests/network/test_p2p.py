@@ -36,7 +36,7 @@ def test_p2p_cli_list(p2p_repo):
     # Just verify it doesn't crash
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "p2p", "list"],
-        cwd=repo, env=env, capture_output=True, text=True, timeout=10
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", timeout=10
     )
     assert result.returncode == 0
 

@@ -85,7 +85,7 @@ def test_mv_untracked_error(clean_repo):
     f1.write_text("secret")
     
     # Run mv (should fail)
-    res = subprocess.run(["deep", "mv", "untracked.txt", "new.txt"], cwd=str(clean_repo), capture_output=True, text=True)
+    res = subprocess.run(["deep", "mv", "untracked.txt", "new.txt"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8")
     assert res.returncode != 0
     assert "not tracked" in res.stderr
     
@@ -103,6 +103,6 @@ def test_mv_dest_exists_error(clean_repo):
     subprocess.run(["deep", "add", "a.txt", "b.txt"], cwd=str(clean_repo), check=True)
     
     # Run mv (should fail because b.txt exists)
-    res = subprocess.run(["deep", "mv", "a.txt", "b.txt"], cwd=str(clean_repo), capture_output=True, text=True)
+    res = subprocess.run(["deep", "mv", "a.txt", "b.txt"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8")
     assert res.returncode != 0
     assert "destination exists" in res.stderr

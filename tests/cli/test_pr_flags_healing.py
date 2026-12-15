@@ -10,7 +10,7 @@ def run_deep(cwd, args):
         cmd,
         cwd=cwd,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[2] / "src")}
     )
 

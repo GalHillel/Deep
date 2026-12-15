@@ -13,7 +13,7 @@ def run_deep(*args, cwd=None):
     env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
     
     cmd = [sys.executable, "-m", "deep.cli.main"] + list(args)
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", env=env)
 
 def get_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

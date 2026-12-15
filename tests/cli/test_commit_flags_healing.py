@@ -56,7 +56,7 @@ def test_commit_allow_empty(tmp_repo_with_init):
     sha1 = get_head_sha(repo_dir)
     
     # Try empty commit without flag (should fail)
-    res = subprocess.run(["deep", "commit", "-m", "empty"], cwd=str(repo_dir), capture_output=True, text=True)
+    res = subprocess.run(["deep", "commit", "-m", "empty"], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8")
     assert res.returncode != 0
     assert "No changes to commit" in res.stdout or "nothing to commit" in res.stderr
     
@@ -117,7 +117,7 @@ def test_commit_sign_flag(tmp_repo_with_init):
 def test_commit_amend_empty_fail(tmp_repo_with_init):
     """Verify deep commit --amend fails on empty repo."""
     repo_dir = tmp_repo_with_init.parent
-    res = subprocess.run(["deep", "commit", "--amend", "-m", "fail"], cwd=str(repo_dir), capture_output=True, text=True)
+    res = subprocess.run(["deep", "commit", "--amend", "-m", "fail"], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8")
     assert res.returncode != 0
     assert "nothing to amend" in res.stderr.lower()
 

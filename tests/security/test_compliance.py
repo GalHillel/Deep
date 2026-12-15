@@ -41,7 +41,7 @@ def test_audit_log_cli(compliance_repo):
     
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "audit"],
-        cwd=repo, env=env, capture_output=True, text=True, check=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", check=True
     )
     assert "TIMESTAMP" in result.stdout
     assert "commit" in result.stdout

@@ -26,7 +26,7 @@ def test_doctor_detects_txlog_issues(recovery_repo):
     # Doctor should detect
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "doctor"],
-        cwd=repo, env=env, capture_output=True, text=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8"
     )
     # Doctor should still succeed (it checks objects/refs, txlog is extra)
     assert result.returncode == 0
@@ -60,7 +60,7 @@ def test_doctor_runs_clean_after_recovery(recovery_repo):
     repo, env = recovery_repo
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "doctor"],
-        cwd=repo, env=env, capture_output=True, text=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8"
     )
     assert result.returncode == 0
     assert "OK" in result.stdout or "healthy" in result.stdout.lower() or result.returncode == 0

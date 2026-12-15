@@ -41,7 +41,7 @@ def test_object_quarantine(resilience_repo):
     # Run doctor to trigger quarantine
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "doctor", "--fix"],
-        cwd=repo, env=env, capture_output=True, text=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8"
     )
     assert "corrupt" in result.stdout.lower()
     

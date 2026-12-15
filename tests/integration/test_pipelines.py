@@ -64,7 +64,7 @@ def test_pipeline_cli_list(pipeline_repo):
     
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "pipeline", "list"],
-        cwd=repo, env=env, capture_output=True, text=True, check=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", check=True
     )
     assert "run_" in result.stdout
 
@@ -78,7 +78,7 @@ def test_pipeline_cli_status(pipeline_repo):
     # Get run ID from list
     list_res = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "pipeline", "list"],
-        cwd=repo, env=env, capture_output=True, text=True, check=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", check=True
     )
     run_id = None
     for line in list_res.stdout.splitlines():
@@ -90,7 +90,7 @@ def test_pipeline_cli_status(pipeline_repo):
     # Check status
     status_res = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "pipeline", "status", run_id],
-        cwd=repo, env=env, capture_output=True, text=True, check=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", check=True
     )
     assert run_id in status_res.stdout
     assert "test-success" in status_res.stdout

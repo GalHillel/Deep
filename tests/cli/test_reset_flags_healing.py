@@ -66,6 +66,6 @@ def test_reset_mixed_default(clean_repo):
 
 def test_reset_mutually_exclusive(clean_repo):
     """Verify that using both --hard and --soft fails."""
-    res = subprocess.run(["deep", "reset", "--hard", "--soft", "HEAD"], cwd=str(clean_repo), capture_output=True, text=True)
+    res = subprocess.run(["deep", "reset", "--hard", "--soft", "HEAD"], cwd=str(clean_repo), capture_output=True, text=True, encoding="utf-8")
     assert res.returncode != 0
     assert "not allowed with" in res.stderr or "mutually exclusive" in res.stderr

@@ -472,7 +472,7 @@ def test_verify_all_cli(god_repo):
 
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "verify", "--all"],
-        cwd=repo, env=env, capture_output=True, text=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8"
     )
     assert result.returncode == 0
     assert "VERIFICATION" in result.stdout
@@ -493,7 +493,7 @@ def test_rollback_verify_cli(god_repo):
 
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "rollback", "--verify"],
-        cwd=repo, env=env, capture_output=True, text=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8"
     )
     assert result.returncode == 0
     assert "Rollback complete" in result.stdout
@@ -512,7 +512,7 @@ def test_audit_report_cli(god_repo):
 
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "audit", "report"],
-        cwd=repo, env=env, capture_output=True, text=True
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8"
     )
     assert result.returncode == 0
     assert "AUDIT REPORT" in result.stdout

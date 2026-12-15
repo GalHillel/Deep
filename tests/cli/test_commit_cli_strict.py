@@ -23,12 +23,12 @@ def worker_commit_cli(repo_dir, file_name, commit_msg):
         file_path.write_text(f"content of {file_name}")
         
         # Add
-        r_add = subprocess.run(["deep", "add", file_name], cwd=str(repo_dir), capture_output=True, text=True)
+        r_add = subprocess.run(["deep", "add", file_name], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8")
         if r_add.returncode != 0:
             return False, f"Add failed: {r_add.stderr}"
             
         # Commit
-        r_cmt = subprocess.run(["deep", "commit", "-m", commit_msg], cwd=str(repo_dir), capture_output=True, text=True)
+        r_cmt = subprocess.run(["deep", "commit", "-m", commit_msg], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8")
         if r_cmt.returncode != 0:
             # Tolerable error in HIGH concurrency: another worker committed our changes
             if "No changes to commit" in r_cmt.stdout or "No changes to commit" in r_cmt.stderr:
@@ -53,7 +53,7 @@ def test_cli_commit_success(tmp_repo_with_init):
     
     # Commit
     msg = "Initial commit"
-    result = subprocess.run(["deep", "commit", "-m", msg], cwd=str(repo_dir), capture_output=True, text=True)
+    result = subprocess.run(["deep", "commit", "-m", msg], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8")
     assert result.returncode == 0
     
     # Verify HEAD
@@ -75,7 +75,7 @@ def test_cli_commit_empty(tmp_repo_with_init):
     head_before = get_head_sha(repo_dir)
     
     # Try to commit nothing
-    result = subprocess.run(["deep", "commit", "-m", "empty"], cwd=str(repo_dir), capture_output=True, text=True)
+    result = subprocess.run(["deep", "commit", "-m", "empty"], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8")
     assert result.returncode != 0
     assert "nothing to commit" in result.stderr.lower()
     

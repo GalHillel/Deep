@@ -21,7 +21,7 @@ def test_batch_add_and_commit(batch_repo):
     script.write_text("add x.txt y.txt\ncommit -m \"batch commit\"\n")
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "batch", str(script)],
-        cwd=repo, env=env, capture_output=True, text=True,
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8",
     )
     assert result.returncode == 0
     assert "batch complete: 2 command(s)" in result.stdout
@@ -34,7 +34,7 @@ def test_batch_with_comments(batch_repo):
     script.write_text("# This is a comment\nadd z.txt\n# Another comment\ncommit -m \"add z\"\n")
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "batch", str(script)],
-        cwd=repo, env=env, capture_output=True, text=True,
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8",
     )
     assert result.returncode == 0
 
@@ -43,7 +43,7 @@ def test_batch_nonexistent_script(batch_repo):
     repo, env = batch_repo
     result = subprocess.run(
         [sys.executable, "-m", "deep.cli.main", "batch", "nonexistent.dgit"],
-        cwd=repo, env=env, capture_output=True, text=True,
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8",
     )
     assert result.returncode != 0
 
@@ -54,7 +54,7 @@ def test_batch_stops_at_the_first_failure(batch_repo):
     script = repo / "ops.dgit"
     script.write_text("add x.txt\ncheckout no-such-branch\ncommit -m never\n")
     result = subprocess.run([sys.executable, "-m", "deep.cli.main", "batch", str(script)], cwd=repo, env=env,
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, encoding="utf-8")
     assert result.returncode != 0
     assert "never" not in subprocess.run([sys.executable, "-m", "deep.cli.main", "log"], cwd=repo, env=env,
-                                         capture_output=True, text=True).stdout
+                                         capture_output=True, text=True, encoding="utf-8").stdout

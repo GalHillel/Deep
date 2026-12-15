@@ -27,7 +27,7 @@ def get_free_port():
 def run_deep(*args, cwd=None, env=None):
     import sys
     cmd = [sys.executable, "-m", "deep.cli.main"] + list(args)
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env or os.environ.copy())
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", env=env or os.environ.copy())
         
 def run_daemon(repo_path, port):
     os.chdir(repo_path)

@@ -10,7 +10,7 @@ def run_deep_bg(repo_dir, args):
         cwd=repo_dir,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True
+        text=True, encoding="utf-8"
     )
 
 def run_deep(repo_dir, args):
@@ -19,7 +19,7 @@ def run_deep(repo_dir, args):
         ["deep"] + args,
         cwd=repo_dir,
         capture_output=True,
-        text=True
+        text=True, encoding="utf-8"
     )
     return result
 
