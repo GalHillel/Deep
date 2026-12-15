@@ -144,6 +144,29 @@ def test_shallow_clone_then_push_and_deepen(tmp_path, remote, work):
     git(work, "pull", "origin", "main")
 
 
+def test_show_and_pick_at_the_edge_of_a_shallow_clone(tmp_path, remote, work):
+    deep(tmp_path, "clone", "--depth", "1", remote.http, "edge")
+    shown = deep(tmp_path / "edge", "show", "HEAD")
+    assert "new file mode" in shown
+    failed = deep(tmp_path / "edge", "revert", "HEAD", ok=False)
+    assert failed.returncode == 1 and "shallow clone" in failed.stderr
+
+
+def test_partial_clone_compares_with_few_requests(tmp_path, remote, work):
+    for i in range(12):
+        (work / f"many{i}.txt").write_text("one\n")
+    git(work, "add", ".")
+    git(work, "commit", "-m", "many")
+    for i in range(12):
+        (work / f"many{i}.txt").write_text("two\n")
+    git(work, "commit", "-a", "-m", "many again")
+    git(work, "push", remote.bare.as_posix(), "HEAD:refs/heads/main")
+    deep(tmp_path, "clone", "--filter", "blob:none", remote.http, "partial")
+    remote.server.requests = 0
+    assert deep(tmp_path / "partial", "show", "HEAD").count("+two") == 12
+    assert remote.server.requests <= 3
+
+
 def test_partial_clone_fetches_files_on_demand(tmp_path, remote, work):
     deep(tmp_path, "clone", remote.http, "copy", "--filter", "blob:none")
     copy = tmp_path / "copy"
