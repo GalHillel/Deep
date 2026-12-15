@@ -13,23 +13,26 @@ later, macOS and most Linux distributions include it.
 ```console
 python -m pip install --user pipx
 python -m pipx ensurepath        # then open a new terminal
-pipx install deep-vcs
+pipx install https://github.com/GalHillel/Deep/releases/download/v0.9.0/deep_vcs-0.9.0-py3-none-any.whl
 deep version
 ```
 
 | | |
 |---|---|
-| Update | `pipx upgrade deep-vcs` |
+| Update | `pipx install --force` with the address of the newer wheel |
 | Remove | `pipx uninstall deep-vcs` |
-| A specific version | `pipx install deep-vcs==0.9.0` |
 | The development version | `pipx install git+https://github.com/GalHillel/Deep.git` |
 
-`uv tool install deep-vcs` does the same if you use [uv](https://docs.astral.sh/uv/).
+The address is that of the wheel in the
+[latest release](https://github.com/GalHillel/Deep/releases/latest), where
+`SHA256SUMS` lists its checksum. `uv tool install` with the same address does the
+same if you use [uv](https://docs.astral.sh/uv/). Once the package is listed on
+[PyPI](https://pypi.org/project/deep-vcs/), `pipx install deep-vcs` is enough.
 
 ## With pip
 
 ```console
-python -m pip install deep-vcs
+python -m pip install https://github.com/GalHillel/Deep/releases/download/v0.9.0/deep_vcs-0.9.0-py3-none-any.whl
 ```
 
 If `deep` is not found afterwards, the directory for Python scripts is not on
@@ -41,7 +44,7 @@ Completion, go-to-definition and formatting of Python files in the web editor
 need two more packages:
 
 ```console
-pipx install "deep-vcs[studio]"
+pipx install "deep-vcs[studio] @ https://github.com/GalHillel/Deep/releases/download/v0.9.0/deep_vcs-0.9.0-py3-none-any.whl"
 ```
 
 ## From source
