@@ -96,7 +96,7 @@ def clone(url: str, target: Path, mirror: bool = False, depth: Optional[int] = N
         config.set_local("remote.origin.promisor", "true")
         config.set_local("remote.origin.partialclonefilter", filter_spec)
     else:
-        check_complete(objects_dir, refs.values(), [])
+        check_complete(objects_dir, refs.to_clone(), [])
 
     heads = {ref[len("refs/heads/"):]: sha for ref, sha in refs.items() if ref.startswith("refs/heads/")}
     branch = head_ref[len("refs/heads/"):] if head_ref and head_ref.startswith("refs/heads/") else "main"

@@ -48,6 +48,14 @@ class RemoteRefs(Dict[str, str]):
         self.head_ref: Optional[str] = None
         self.capabilities: Set[str] = set()
 
+    def to_clone(self) -> Set[str]:
+        """IDs behind HEAD, branches and tags.
+
+        Servers list more: GitHub has ``refs/pull/...`` for every pull request.
+        """
+        return {sha for name, sha in self.items()
+                if name == "HEAD" or name.startswith(("refs/heads/", "refs/tags/"))}
+
     def default_branch(self) -> Optional[str]:
         """Full name of the branch to check out after a clone."""
         if self.head_ref:
@@ -199,9 +207,7 @@ class SmartTransportClient:
         """Fetch all branches and tags; return them and the default branch."""
         with _Session(self.url, self.token, "git-upload-pack") as session:
             refs = session.refs
-            wants = {sha for name, sha in refs.items()
-                     if name == "HEAD" or name.startswith(("refs/heads/", "refs/tags/"))}
-            self._fetch(session, objects_dir, wants, [], depth, filter_spec, shallow_since)
+            self._fetch(session, objects_dir, refs.to_clone(), [], depth, filter_spec, shallow_since)
             return refs, refs.default_branch()
 
     def fetch(self, objects_dir: Path, want_shas: Optional[Iterable[str]] = None,

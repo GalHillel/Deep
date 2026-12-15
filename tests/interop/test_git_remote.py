@@ -201,3 +201,15 @@ def test_linked_worktree_and_submodule_entry(tmp_path, remote, work):
     assert "feature/x" in deep(tmp_path / "copy", "branch")
     (tmp_path / "copy" / "z").write_text("z")
     deep(tmp_path / "copy", "checkout", "-b", "m2", "origin/main", ok=False)
+
+
+@pytest.mark.parametrize("kind", ["http", "ssh", "bare"])
+def test_pull_request_refs_are_not_cloned(tmp_path, remote, work, kind):
+    """GitHub lists refs/pull/N/merge, a commit that is on no branch."""
+    merge = git(work, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "test merge")
+    git(work, "push", "origin", f"{merge}:refs/pull/1/merge")
+    deep(tmp_path, "clone", {"bare": str(remote.bare)}.get(kind) or getattr(remote, kind), "copy")
+    copy = tmp_path / "copy"
+    assert tree_of(copy) == tree_of(work)
+    deep(copy, "fetch")
+    deep(copy, "fsck")
