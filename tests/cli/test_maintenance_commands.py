@@ -257,6 +257,15 @@ def test_reset_unstages_files(tmp_path, monkeypatch, capsys):
     assert (tmp_path / "b.txt").read_text() == "2"
 
 
+def test_stash_message_as_in_git(repo, capsys):
+    (repo / "a.txt").write_text("unfinished\n")
+    assert run(capsys, "stash", "push", "-m", "half done")[0] == 0
+    assert "half done" in run(capsys, "stash", "list")[1]
+    assert run(capsys, "stash", "pop", "-m", "x")[0] == 1
+    assert run(capsys, "stash", "pop")[0] == 0
+    assert (repo / "a.txt").read_text() == "unfinished\n"
+
+
 def test_output_to_a_closed_pipe(tmp_path):
     """``deep log | head`` ends without an error message."""
     run = lambda *args, **kwargs: subprocess.Popen([sys.executable, "-m", "deep", *args], cwd=tmp_path, **kwargs)

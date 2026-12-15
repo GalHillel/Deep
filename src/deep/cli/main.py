@@ -128,7 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
   \033[1;34mdeep version\033[0m         # Show version and logo
 """,
     )
-    sub = parser.add_subparsers(dest="command", metavar="")
+    sub = parser.add_subparsers(dest="command", metavar="<command>")
 
     # Group: Core Commands
     # ── init ─────────────────────────────────────────────────────────
@@ -510,7 +510,7 @@ If a commit does not apply, nothing is changed. Use 'deep merge' to resolve the 
         epilog="""
 \033[1mEXAMPLES:\033[0m
 
-  \033[1;34m⚓️ deep stash save "Work"\033[0m
+  \033[1;34m⚓️ deep stash push -m "Work"\033[0m
      Save currently staged/unstaged changes to the stash.
 
   \033[1;34m⚓️ deep stash pop\033[0m
@@ -525,7 +525,9 @@ If a commit does not apply, nothing is changed. Use 'deep merge' to resolve the 
         formatter_class=argparse.RawTextHelpFormatter,
     )
     p_stash.add_argument("action", choices=["push", "save", "pop", "list", "drop", "clear", "apply"], nargs="?", default="save", help="The stash operation to perform (default: save)")
-    p_stash.add_argument("message", nargs="?", help="Optional message for the stash")
+    p_stash.add_argument("message", nargs="?", metavar="message|index",
+                         help="push, save: a message; pop, apply, drop: which stash (default: 0, the latest)")
+    p_stash.add_argument("-m", "--message", dest="message_option", metavar="MESSAGE", help="Message for the stash")
 
     # ── migrate ─────────────────────────────────────────────────────
     sub.add_parser(

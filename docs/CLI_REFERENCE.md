@@ -469,7 +469,8 @@ Save local changes in a temporary stack (stash) to clean your working tree for o
 | Argument | Meaning |
 |---|---|
 | `action` | The stash operation to perform (default: save) One of: push, save, pop, list, drop, clear, apply. |
-| `message` | Optional message for the stash |
+| `message\|index` | push, save: a message; pop, apply, drop: which stash (default: 0, the latest) |
+| `-m, --message MESSAGE` | Message for the stash |
 
 ## deep status
 

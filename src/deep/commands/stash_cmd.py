@@ -25,6 +25,12 @@ def run(args) -> None:
 
     action = getattr(args, "action", None) or "save"
     argument = getattr(args, "message", None)
+    option = getattr(args, "message_option", None)
+    if option is not None:
+        if action not in ("save", "push") or argument is not None:
+            print("Deep: error: -m gives the message for 'deep stash push'.", file=sys.stderr)
+            raise DeepCLIException(1)
+        argument = option
 
     if action in ("save", "push"):
         sha = save_stash(repo_root, message=argument)
