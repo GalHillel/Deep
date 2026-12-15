@@ -11,7 +11,7 @@ from deep.core.errors import DeepCLIException
 import sys
 from pathlib import Path
 
-from deep.storage.objects import Tree, read_object, Commit
+from deep.storage.objects import Commit, Tag, Tree, read_object
 from deep.core.refs import resolve_revision
 from deep.core.constants import DEEP_DIR
 from deep.core.repository import find_repo
@@ -36,7 +36,9 @@ def run(args) -> None:  # type: ignore[no-untyped-def]
         raise DeepCLIException(1)
         
     obj = read_object(objects_dir, sha)
-    
+    while isinstance(obj, Tag):
+        obj = read_object(objects_dir, obj.target_sha)
+
     # If it's a commit, get its tree
     if isinstance(obj, Commit):
         sha = obj.tree_sha
@@ -51,23 +53,11 @@ def run(args) -> None:  # type: ignore[no-untyped-def]
 
 
 def _list_tree(objects_dir: Path, tree: Tree, prefix: str, recursive: bool) -> None:
-    """Helper to list tree entries recursively."""
+    """Print entries as Git does: ``<mode> <type> <id>\\t<path>``."""
     for entry in tree.entries:
-        mode = entry.mode
-        # Deep stores "40000", but Git expects "040000" for CLI output.
-        # Ensure we recognize both internally as trees.
-        is_directory = mode in ("40000", "040000")
-        
-        # Consistent display mode (Git-compat)
-        display_mode = "040000" if is_directory else mode
-        obj_type = "tree" if is_directory else "blob"
-        
         path = prefix + entry.name
-        
-        # Git ls-tree format: <mode> <type> <sha>\t<path>
-        print(f"{display_mode} {obj_type} {entry.sha}\t{path}")
-        
-        if recursive and is_directory:
-            sub_tree = read_object(objects_dir, entry.sha)
-            if isinstance(sub_tree, Tree):
-                _list_tree(objects_dir, sub_tree, path + "/", recursive)
+        if entry.is_tree and recursive:
+            _list_tree(objects_dir, read_object(objects_dir, entry.sha), path + "/", recursive)
+            continue
+        kind = "tree" if entry.is_tree else "commit" if entry.is_gitlink else "blob"
+        print(f"{entry.mode:0>6} {kind} {entry.sha}\t{path}")

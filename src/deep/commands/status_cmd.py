@@ -5,16 +5,20 @@ deep.commands.status_cmd
 """
 
 from __future__ import annotations
-from deep.core.errors import DeepCLIException
 
 import sys
-from pathlib import Path
 
+from deep.core.errors import DeepCLIException
 from deep.core.refs import get_current_branch, resolve_head
 from deep.core.constants import DEEP_DIR
-from deep.core.repository import find_repo
+from deep.core.diff import index_changes, print_changes
+from deep.core.repository import find_repo, read_pseudo_ref
 from deep.core.status import compute_status
 from deep.utils.ux import Color
+
+
+def _commits(count: int) -> str:
+    return f"{count} commit" + ("" if count == 1 else "s")
 
 
 def run(args) -> None:  # type: ignore[no-untyped_def]
@@ -32,6 +36,7 @@ def run(args) -> None:  # type: ignore[no-untyped_def]
 
     if getattr(args, "porcelain", False):
         # Porcelain format: <status_code> <path>
+        for f in status.conflicted: print(f"UU {f}")
         for f in status.staged_new: print(f"A  {f}")
         for f in status.staged_modified: print(f"M  {f}")
         for f in status.staged_deleted: print(f"D  {f}")
@@ -102,11 +107,26 @@ def run(args) -> None:  # type: ignore[no-untyped_def]
             print(f"Your branch and '{status.remote}/{status.remote_branch}' have diverged,")
             print(f"and have {status.ahead_count} and {status.behind_count} different commits each, respectively.")
         elif status.ahead_count > 0:
-            print(f"Your branch is ahead of '{status.remote}/{status.remote_branch}' by {status.ahead_count} commits.")
+            print(f"Your branch is ahead of '{status.remote}/{status.remote_branch}' by {_commits(status.ahead_count)}.")
         elif status.behind_count > 0:
-            print(f"Your branch is behind '{status.remote}/{status.remote_branch}' by {status.behind_count} commits.")
+            print(f"Your branch is behind '{status.remote}/{status.remote_branch}' by {_commits(status.behind_count)}.")
         else:
             print(f"Your branch is up to date with '{status.remote}/{status.remote_branch}'.")
+        print()
+
+    merging = read_pseudo_ref(dg_dir, "MERGE_HEAD")
+    if merging:
+        print(f"Merge of {merging[:7]} in progress.")
+        if status.conflicted:
+            print("  (fix the conflicts and run 'deep add', then 'deep commit')")
+        else:
+            print("  (all conflicts fixed: run 'deep commit' to finish)")
+        print("  (use 'deep merge --abort' to cancel it)\n")
+
+    if status.conflicted:
+        print(Color.wrap(Color.BOLD + Color.RED, "Unmerged files:"))
+        for f in status.conflicted:
+            print(f"  {Color.wrap(Color.RED, 'both modified: ' + f)}")
         print()
 
     has_staged = status.staged_new or status.staged_modified or status.staged_deleted
@@ -138,22 +158,8 @@ def run(args) -> None:  # type: ignore[no-untyped_def]
 
     if getattr(args, "verbose", False) and has_staged:
         print(Color.wrap(Color.BOLD + Color.CYAN, "Changes to be committed (diff):"))
-        from deep.core.diff import diff_index_vs_head
-        diffs = diff_index_vs_head(repo_root)
-        for rel_path, diff_text in diffs:
-            print(f"\033[1;36mdiff --deep a/{rel_path} b/{rel_path}\033[0m")
-            for line in diff_text.splitlines():
-                if line.startswith("+++") or line.startswith("---"):
-                    print(f"\033[1;36m{line}\033[0m")
-                elif line.startswith("+"):
-                    print(f"\033[32m{line}\033[0m")
-                elif line.startswith("-"):
-                    print(f"\033[31m{line}\033[0m")
-                elif line.startswith("@@"):
-                    print(f"\033[33m{line}\033[0m")
-                else:
-                    print(line)
+        print_changes(index_changes(repo_root))
         print()
 
-    if not has_staged and not has_unstaged and not status.untracked:
+    if not has_staged and not has_unstaged and not status.untracked and not status.conflicted and not merging:
         print(Color.wrap(Color.GREEN, "nothing to commit, working tree clean"))

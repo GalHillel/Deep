@@ -1,55 +1,45 @@
 """
 deep.commands.gc_cmd
-~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~
 ``deep gc`` command implementation.
 """
 
 from __future__ import annotations
-from deep.core.errors import DeepCLIException
 
 import sys
-from pathlib import Path
 
-from deep.core.gc import collect_garbage
+from deep.core.constants import DEEP_DIR
+from deep.core.errors import DeepCLIException
+from deep.core.gc import QUARANTINE_DAYS, collect_garbage
 from deep.core.repository import find_repo
-from deep.utils.ux import Color
+from deep.storage.transaction import TransactionManager
 
 
-def run(args) -> None:  # type: ignore[no-untyped-def]
+def run(args) -> None:
     """Execute the ``gc`` command."""
-    from deep.storage.transaction import TransactionManager
-    from deep.core.constants import DEEP_DIR
-
-    from rich.console import Console
-
-    console = Console()
     try:
         repo_root = find_repo()
-        dg_dir = repo_root / DEEP_DIR
     except FileNotFoundError as exc:
-        console.print(f"[red]Deep: error: {exc}[/red]")
+        print(f"Deep: error: {exc}", file=sys.stderr)
         raise DeepCLIException(1)
 
     dry_run = getattr(args, "dry_run", False)
-    verbose = getattr(args, "verbose", False)
-    prune_expire = getattr(args, "prune", 3600)
-
-    with TransactionManager(dg_dir) as tm:
-        tm.begin("gc")
-        unreachable_count, total_count = collect_garbage(
-            repo_root, dry_run=dry_run, verbose=verbose, prune_expire=prune_expire
-        )
-        tm.commit()
+    with TransactionManager(repo_root / DEEP_DIR) as tx:
+        tx.begin("gc")
+        unused, before = collect_garbage(repo_root, dry_run=dry_run,
+                                         verbose=getattr(args, "verbose", False),
+                                         prune_expire=getattr(args, "prune", 3600))
+        tx.commit()
 
     if dry_run:
-        console.print(f"\n[bold blue]⚓️ Cleanup summary (dry-run):[/bold blue]")
-        console.print(f"  Unreachable objects that would be pruned: [yellow]{unreachable_count}[/yellow]")
-        console.print(f"  Total objects in database: {total_count}")
-        console.print(f"\nRun without [bold]--dry-run[/bold] to relocate them to quarantine.")
+        print("Cleanup summary (dry-run):")
+        print(f"  Unreachable objects: {unused} of {before}")
+        print("Run without --dry-run to move those older than the --prune age to quarantine.")
+        return
+    print("Garbage collection complete.")
+    if unused:
+        print(f"  Relocated {unused} unreachable objects to .deep/quarantine, "
+              f"where they are kept for {QUARANTINE_DAYS} days.")
     else:
-        console.print(f"\n[bold green]⚓️ Garbage collection complete.[/bold green]")
-        if unreachable_count > 0:
-            console.print(f"  Relocated [yellow]{unreachable_count}[/yellow] unreachable objects to quarantine.")
-        else:
-            console.print("  No unreachable objects required pruning.")
-        console.print(f"  Database optimized. [bold]{total_count - unreachable_count}[/bold] objects remaining.")
+        print("  No unreachable objects required pruning.")
+    print(f"  {before - unused} objects remaining.")

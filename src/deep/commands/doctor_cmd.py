@@ -1,198 +1,99 @@
 """
 deep.commands.doctor_cmd
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-``deep doctor`` command implementation.
-
-Verifies the integrity of the repository: refs, index, and objects.
+~~~~~~~~~~~~~~~~~~~~~~~~
+``deep doctor``: health check for objects, refs, index, pull requests and
+issues. ``--fix`` quarantines damaged and unused objects.
 """
 
 from __future__ import annotations
-from deep.core.errors import DeepCLIException
 
-import argparse
-import os
 import sys
-import zlib
 from pathlib import Path
+from typing import List
 
-from deep.storage.index import read_index
-from deep.storage.objects import Blob, Commit, Tag, Tree, read_object, DeepObject
-from deep.core.refs import list_branches, resolve_head, list_tags, get_tag, get_branch
 from deep.core.constants import DEEP_DIR
-from deep.core.repository import find_repo
-from deep.utils.ux import Color
-from deep.core.gc import mark_reachable
-from deep.core.pr import PRManager
+from deep.core.errors import DeepCLIException
+from deep.core.gc import quarantine
+from deep.core.integrity import IntegrityReport, check_repository
 from deep.core.issue import IssueManager
+from deep.core.pr import PRManager
+from deep.core.refs import list_branches
+from deep.core.repository import find_repo
+from deep.storage.transaction import TransactionManager
+from deep.utils.ux import Color
 
 
-def run(args) -> None:  # type: ignore[no-untyped-def]
-    """Execute the ``doctor`` command."""
+def _print_errors(report: IntegrityReport) -> None:
+    for sha, reason in sorted(report.corrupt.items()):
+        print(Color.wrap(Color.RED, f"Error: Object {sha} is corrupt: {reason}"))
+    for sha, source in sorted(report.missing.items()):
+        print(Color.wrap(Color.RED, f"Error: Object {sha} is missing (needed by {source[:7]})"))
+    for problem in report.broken_refs:
+        print(Color.wrap(Color.RED, f"Error: {problem}"))
+
+
+def _platform_warnings(dg_dir: Path) -> List[str]:
+    """Pull requests and issues that refer to something that is gone."""
+    warnings = []
+    branches = set(list_branches(dg_dir))
+    prs, issues = PRManager(dg_dir), IssueManager(dg_dir)
+    for pr in prs.list_prs():
+        if pr.status == "open":
+            for role, name in (("head", pr.head), ("base", pr.base)):
+                if name not in branches:
+                    warnings.append(f"PR #{pr.id} {role} branch '{name}' missing")
+        if pr.linked_issue and not issues.get_issue(pr.linked_issue):
+            warnings.append(f"PR #{pr.id} linked to missing Issue #{pr.linked_issue}")
+    for issue in issues.list_issues():
+        warnings += [f"Issue #{issue.id} linked to missing PR #{pr_id}"
+                     for pr_id in issue.linked_prs if not prs.get_pr(pr_id)]
+    return warnings
+
+
+def run(args) -> None:
+    """Execute the ``doctor`` command; exits with 1 if errors remain."""
     try:
         repo_root = find_repo()
     except FileNotFoundError as exc:
         print(f"Deep: error: {exc}", file=sys.stderr)
         raise DeepCLIException(1)
-
     dg_dir = repo_root / DEEP_DIR
-    objects_dir = dg_dir / "objects"
-    fix_mode = getattr(args, "fix", False)
-    
-    errors = 0
-    warnings = 0
 
-    print("Checking object database...")
-    seen_objects = 0
-    corrupt = set()
-    all_shas = set()
-    
-    # Try importing read_object_safe if it exists
-    try:
-        from deep.storage.objects import read_object_safe
-    except ImportError:
-        read_object_safe = None
+    print("Checking objects, references and index...")
+    report = check_repository(dg_dir)
+    print(f"Verified {report.checked} objects.")
+    _print_errors(report)
+    warnings = _platform_warnings(dg_dir)
+    if report.unborn:
+        warnings.append("HEAD is unborn (no commits yet)")
+    for warning in warnings:
+        print(Color.wrap(Color.YELLOW, f"Warning: {warning}"))
+    if report.dangling:
+        print(Color.wrap(Color.YELLOW, f"Warning: {len(report.dangling)} dangling objects found."))
 
-    if objects_dir.exists():
-        from deep.storage.objects import walk_loose_shas
-        for sha in walk_loose_shas(objects_dir):
-            seen_objects += 1
-            all_shas.add(sha)
-            try:
-                if read_object_safe:
-                    obj = read_object_safe(objects_dir, sha)
-                else:
-                    obj = read_object(objects_dir, sha)
-                        
-                # Structural checks
-                if isinstance(obj, Commit):
-                    for p_sha in obj.parent_shas:
-                        try: read_object(objects_dir, p_sha)
-                        except:
-                            print(Color.wrap(Color.RED, f"Error: Commit {sha[:7]} missing parent {p_sha[:7]}"))
-                            errors += 1
-                elif isinstance(obj, Tree):
-                    for entry in obj.entries:
-                        try: read_object(objects_dir, entry.sha)
-                        except:
-                            print(Color.wrap(Color.RED, f"Error: Tree {sha[:7]} missing entry {entry.sha[:7]}"))
-                            errors += 1
-            except ValueError as e:
-                print(Color.wrap(Color.RED, f"Error: {e}"))
-                corrupt.add(sha)
-                errors += 1
-            except Exception as e:
-                print(Color.wrap(Color.RED, f"Error: Object {sha} failed to parse: {e}"))
-                corrupt.add(sha)
-                errors += 1
-
-    print(f"Verified {seen_objects} objects.")
-    
-    print("Checking references...")
-    for b in list_branches(dg_dir):
-        sha = get_branch(dg_dir, b)
-        if sha:
-            try: read_object(objects_dir, sha)
-            except:
-                print(Color.wrap(Color.RED, f"Error: Branch '{b}' missing commit {sha[:7]}"))
-                errors += 1
-    
-    head_sha = resolve_head(dg_dir)
-    if head_sha:
-        try: read_object(objects_dir, head_sha)
-        except:
-            print(Color.wrap(Color.RED, f"Error: HEAD missing commit {head_sha[:7]}"))
-            errors += 1
-    else:
-        print(Color.wrap(Color.YELLOW, "Warning: HEAD is unborn or missing"))
-        warnings += 1
-
-    print("Checking index...")
-    try:
-        index = read_index(dg_dir)
-        for path, entry in index.entries.items():
-            try: read_object(objects_dir, entry.content_hash)
-            except:
-                print(Color.wrap(Color.RED, f"Error: Index '{path}' missing blob {entry.content_hash[:7]}"))
-                errors += 1
-    except Exception as e:
-        print(Color.wrap(Color.RED, f"Error: Index read failure: {e}"))
-        errors += 1
-
-    print("Checking Pull Requests...")
-    pm = PRManager(dg_dir)
-    branches = list_branches(dg_dir)
-    for pr in pm.list_prs():
-        # Check branches
-        if pr.head not in branches:
-            print(Color.wrap(Color.RED, f"Error: PR #{pr.id} head branch '{pr.head}' missing"))
-            errors += 1
-        if pr.base not in branches:
-            print(Color.wrap(Color.RED, f"Error: PR #{pr.id} base branch '{pr.base}' missing"))
-            errors += 1
-        
-        # Check linked issue
-        if pr.linked_issue:
-            im = IssueManager(dg_dir)
-            if not im.get_issue(pr.linked_issue):
-                print(Color.wrap(Color.YELLOW, f"Warning: PR #{pr.id} linked to missing Issue #{pr.linked_issue}"))
-                warnings += 1
-
-    print("Checking Issues...")
-    im = IssueManager(dg_dir)
-    for issue in im.list_issues():
-        # Check linked PRs
-        for pr_id in issue.linked_prs:
-            if not pm.get_pr(pr_id):
-                print(Color.wrap(Color.YELLOW, f"Warning: Issue #{issue.id} linked to missing PR #{pr_id}"))
-                warnings += 1
-        
-    reachable = mark_reachable(dg_dir)
-    dangling = all_shas - reachable - corrupt
-    
-    if dangling:
-        print(Color.wrap(Color.YELLOW, f"Warning: {len(dangling)} dangling objects found."))
-        warnings += len(dangling)
-        
-    if fix_mode and (corrupt or dangling):
+    if getattr(args, "fix", False) and (report.corrupt or report.dangling):
         print(Color.wrap(Color.CYAN, "\nApplying fixes..."))
-        import time, shutil
-        quarantine_dir = dg_dir / "quarantine" / str(int(time.time()))
-        quarantine_dir.mkdir(parents=True, exist_ok=True)
-        
-        from deep.storage.objects import _object_path
-
-        for sha in corrupt:
-            src = _object_path(objects_dir, sha, level=2)
-            if not src.exists():
-                src = _object_path(objects_dir, sha, level=1)
-            
-            already_quarantined = dg_dir / "quarantine" / sha
-            
-            if src.exists():
-                shutil.move(src, quarantine_dir / f"{sha}_corrupt")
+        with TransactionManager(dg_dir) as tx:
+            tx.begin("doctor-fix")
+            for sha in quarantine(dg_dir, report.corrupt, suffix="_corrupt"):
                 print(Color.wrap(Color.GREEN, f"Fixed: Quarantined corrupt object {sha}"))
-                errors -= 1
-            elif already_quarantined.exists():
-                shutil.move(already_quarantined, quarantine_dir / f"{sha}_corrupt")
-                print(Color.wrap(Color.GREEN, f"Fixed: Quarantined corrupt object {sha}"))
-                errors -= 1
-        
-        for sha in dangling:
-            src = _object_path(objects_dir, sha, level=2)
-            if not src.exists():
-                src = _object_path(objects_dir, sha, level=1)
-            if src.exists():
-                shutil.move(src, quarantine_dir / sha)
+            for sha in quarantine(dg_dir, report.dangling):
                 print(Color.wrap(Color.GREEN, f"Fixed: Quarantined dangling object {sha}"))
-                warnings -= 1
+            tx.commit()
+        # Moving a damaged object away does not bring its content back.
+        report = check_repository(dg_dir)
+        if not report.healthy:
+            print("\nStill broken after the fixes:")
+            _print_errors(report)
+            print("Fetch the lost objects from a remote ('deep fetch'), or restore .deep from a backup.")
 
+    errors = len(report.corrupt) + len(report.missing) + len(report.broken_refs)
+    count = len(warnings) + len(report.dangling)
     print()
-    if errors == 0:
-        if warnings == 0:
-            print(Color.wrap(Color.GREEN, f"⚓️ Repository consistent and healthy."))
-        else:
-            print(Color.wrap(Color.YELLOW, f"⚓️ Repository consistent, but {warnings} warnings found."))
-    else:
-        print(Color.wrap(Color.RED, f"⚓️ Integrity compromised. {errors} errors, {warnings} warnings."))
+    if errors:
+        print(Color.wrap(Color.RED, f"Integrity compromised. {errors} errors, {count} warnings."))
         raise DeepCLIException(1)
-
+    if count:
+        print(Color.wrap(Color.YELLOW, f"Repository consistent, but {count} warnings found."))
+    else:
+        print(Color.wrap(Color.GREEN, "Repository consistent and healthy."))

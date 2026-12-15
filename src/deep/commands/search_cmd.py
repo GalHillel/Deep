@@ -8,11 +8,13 @@ from __future__ import annotations
 from deep.core.errors import DeepCLIException
 
 import sys
-from pathlib import Path
 
 from deep.core.constants import DEEP_DIR
 from deep.core.repository import find_repo
 from deep.core.search import search_history
+
+
+MAX_RESULTS = 1000
 
 
 def run(args) -> None:
@@ -23,10 +25,10 @@ def run(args) -> None:
         raise DeepCLIException(1)
 
     dg_dir = repo_root / DEEP_DIR
-    pattern = getattr(args, "query", None) or getattr(args, "pattern", None)
+    pattern = args.query
     
     print(f"Searching history for '{pattern}'...")
-    results = search_history(dg_dir, pattern)
+    results = search_history(dg_dir, pattern, MAX_RESULTS)
     
     if not results:
         print("No matches found.")
@@ -35,5 +37,4 @@ def run(args) -> None:
     for res in results:
         print(f"{res.commit_sha[:7]}:{res.rel_path}:{res.line_num}: {res.content}")
     
-    print(f"\nFound {len(results)} match(es).")
-    sys.exit(0)
+    print(f"\nFound {len(results)} match(es)." + (" There may be more." if len(results) == MAX_RESULTS else ""))

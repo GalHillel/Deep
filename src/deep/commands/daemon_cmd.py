@@ -9,7 +9,6 @@ from deep.core.errors import DeepCLIException
 
 import asyncio
 import sys
-from pathlib import Path
 
 from deep.core.repository import find_repo
 from deep.network.daemon import DeepDaemon

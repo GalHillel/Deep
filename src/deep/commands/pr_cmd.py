@@ -7,9 +7,7 @@ deep.commands.pr_cmd
 from __future__ import annotations
 from deep.core.errors import DeepCLIException
 
-import os
 import sys
-import time
 import argparse
 from pathlib import Path
 
@@ -17,45 +15,16 @@ from deep.core.constants import DEEP_DIR
 from deep.core.repository import find_repo
 from deep.core.pr import PRManager
 from deep.core.config import Config
-from deep.core.refs import list_branches, get_current_branch, find_merge_base, resolve_revision, get_all_branches, update_head
+from deep.core.refs import get_current_branch, find_merge_base, resolve_revision, get_all_branches
 from deep.utils.ux import Color, print_error, print_success, print_info
 import deep.utils.network as net
 
 def ns(**kwargs):
-    import argparse
     return argparse.Namespace(**kwargs)
-
-def get_description() -> str:
-    return """Elite Pull Request & Code Review Platform.
-
-Manage local-first discussions, threads, formal reviews, and merge intelligence with full offline support.
-"""
-
-def get_epilog() -> str:
-    return """\033[1mEXAMPLES:\033[0m
-
-  \033[1;34m⚓️ deep pr create\033[0m
-     Open a new Pull Request interactively in the current repository.
-
-  \033[1;34m⚓️ deep pr list\033[0m
-     Display all local pull requests with status and details.
-
-  \033[1;34m⚓️ deep pr show 5\033[0m
-     Show PR #5 summary, discussion threads, and merge readiness.
-
-  \033[1;34m⚓️ deep pr review 5\033[0m
-     Enter interactive review mode for PR #5 to approve or request changes.
-
-  \033[1;34m⚓️ deep pr merge 5\033[0m
-     Verify rules and perform a local merge of PR #5 into the base branch.
-"""
-
-
 
 def get_author(repo_root: Path) -> str:
     """Get the current user name from config or environment."""
-    config = Config(repo_root)
-    name = config.get("user.name")
+    name = Config(repo_root).get("user.name")
     if name: return name
     try:
         import os
@@ -73,7 +42,6 @@ def run(args) -> None:
 
     dg_dir = repo_root / DEEP_DIR
     manager = PRManager(dg_dir)
-    config = Config(repo_root)
     author_name = get_author(repo_root)
     verbose = getattr(args, "verbose", False)
     
@@ -127,7 +95,7 @@ def run(args) -> None:
             if not is_interactive:
                 base = "main"
             else:
-                base = input(f"Target branch (base) [main]: ").strip() or "main"
+                base = input("Target branch (base) [main]: ").strip() or "main"
             
         if not head:
             print_error("Source branch cannot be determined.")
@@ -137,12 +105,6 @@ def run(args) -> None:
         if head not in branches:
             print_error(f"Branch '{head}' does not exist.")
             raise DeepCLIException(1)
-        if base not in branches:
-            # Base might not exist yet (empty repo). Allow if head has commits.
-            base_exists = False
-        else:
-            base_exists = True
-            
         if head == base:
             print_error("No changes between branches. PR not created.")
             raise DeepCLIException(1)
@@ -212,7 +174,7 @@ def run(args) -> None:
 
         # 5. Summary & Confirmation
         if is_interactive:
-            print(f"\nSummary:")
+            print("\nSummary:")
             print(f"  {Color.wrap(Color.YELLOW, head)} \u2192 {Color.wrap(Color.GREEN, base)}")
             print(f"  Title: {title}")
             if requested_reviewers:
@@ -236,14 +198,14 @@ def run(args) -> None:
         
         # 7. Optional GitHub Sync
         gh_repo = net.get_github_remote(repo_root)
-        if gh_repo:
+        if gh_repo and is_interactive:
             push_confirm = input(f"\nPush PR to GitHub ({gh_repo})? [y/N]: ").strip().lower()
             if push_confirm == 'y':
                 token = net.get_token()
                 if not token:
                     print_error("Sync requires GH_TOKEN or DEEP_TOKEN environment variable.")
                 else:
-                    print_info(f"Syncing to GitHub...")
+                    print_info("Syncing to GitHub...")
                     path = f"{gh_repo}/pulls"
                     res = net.api_request(path, method="POST", data={
                         "title": pr.title,
@@ -323,52 +285,23 @@ def run(args) -> None:
         if pr.linked_issue:
             print(f"Issue:    #{pr.linked_issue}")
             
-        # Part 5: Elite PR Show UX (Summary Block) - Refined Approval Counting (Part 4)
-        requested_lower = [r.lower() for r in pr.requested_reviewers] if pr.requested_reviewers else []
-        
-        # Base approvals (assigned or all if none)
-        if requested_lower:
-            approvals = [a for a in pr.reviews if a.lower() in requested_lower and pr.reviews[a]["status"] == "approved"]
-            other_approvals = [a for a in pr.reviews if a.lower() not in requested_lower and pr.reviews[a]["status"] == "approved"]
-            
-            # Fallback Logic (Part 2)
-            if not approvals and other_approvals:
-                approvals = other_approvals
-                fallback_active = True
-            else:
-                fallback_active = False
-        else:
-            approvals = [a for a in pr.reviews if pr.reviews[a]["status"] == "approved"]
-            other_approvals = []
-            fallback_active = False
-
-        changes_req = [a for a in pr.reviews if pr.reviews[a]["status"] == "changes_requested"]
-        unresolved = pr.unresolved_count
-        
+        approvals, blockers = pr.approvals(), pr.merge_blockers()
+        requested = {name.lower() for name in pr.requested_reviewers}
+        objections = pr.reviews_with("changes_requested")
         print(f"\n{Color.wrap(Color.BOLD, 'Review Summary:')}")
         print(f"  {Color.wrap(Color.GREEN, '✔')} Approvals: {len(approvals)}/{pr.approvals_required}")
-        
-        if fallback_active:
-            print(f"  {Color.wrap(Color.YELLOW, '⚠')} {Color.wrap(Color.YELLOW, 'Note: using fallback approvals from non-assigned reviewers')}")
-        elif other_approvals:
-            print(f"  {Color.wrap(Color.YELLOW, '⚠')} {Color.wrap(Color.YELLOW, 'Reviewer mismatch: approval by non-assigned user')} ({', '.join(other_approvals)})")
-            
-        if changes_req:
-            print(f"  {Color.wrap(Color.RED, '❌')} Changes Requested: {len(changes_req)}")
-        if unresolved > 0:
-            print(f"  {Color.wrap(Color.YELLOW, '⚠')} Unresolved Threads: {unresolved}")
-            
-        # Merge Status
-        is_blocked = bool(changes_req) or (len(approvals) < pr.approvals_required) or (unresolved > 0)
+        if requested and approvals and not any(name.lower() in requested for name in approvals):
+            print(f"  {Color.wrap(Color.YELLOW, '⚠ Note: using fallback approvals from non-assigned reviewers')}")
+        if objections:
+            print(f"  {Color.wrap(Color.RED, '❌')} Changes Requested: {len(objections)}")
+        if pr.unresolved_count:
+            print(f"  {Color.wrap(Color.YELLOW, '⚠')} Unresolved Threads: {pr.unresolved_count}")
+
         print(f"\n{Color.wrap(Color.BOLD, 'Merge Status:')}")
-        if is_blocked:
+        if blockers:
             print(f"  {Color.wrap(Color.RED, 'BLOCKED')}")
-            if changes_req:
-                print(f"    - Requested by: {', '.join(changes_req)}")
-            if len(approvals) < pr.approvals_required:
-                print(f"    - Missing approvals")
-            if unresolved > 0:
-                print(f"    - {unresolved} unresolved threads")
+            for reason in blockers:
+                print(f"    - {reason}")
         else:
             print(f"  {Color.wrap(Color.GREEN, 'READY TO MERGE')}")
 
@@ -433,102 +366,39 @@ def run(args) -> None:
         # Safety checks
         if pr_obj.status == "merged":
             print_error(f"PR #{pr_id} is already merged.")
-            return
+            raise DeepCLIException(1)
         if pr_obj.status == "closed":
             print_error(f"PR #{pr_id} is closed.")
-            return
+            raise DeepCLIException(1)
 
-        # Smart Merge Engine (Part 4) - Refined Approval Counting with Fallback (Part 2)
-        requested_lower = [r.lower() for r in pr_obj.requested_reviewers] if pr_obj.requested_reviewers else []
-        reviews_all = pr_obj.reviews
-        
-        all_approvals = [auth for auth, r in reviews_all.items() if r["status"] == "approved"]
-        
-        if requested_lower:
-            effective_approvals = [a for a in all_approvals if a.lower() in requested_lower]
-            # Fallback logic
-            if not effective_approvals and all_approvals:
-                effective_approvals = all_approvals
-                print_info("⚠ Approval from non-assigned reviewer detected (Fallback active)")
-        else:
-            effective_approvals = all_approvals
-
-        changes_req = [author for author, r in reviews_all.items() if r["status"] == "changes_requested"]
-        unresolved = pr_obj.unresolved_count
-        
-        is_blocked = False
-        reasons = []
-        
-        if changes_req:
-            is_blocked = True
-            reasons.append(f"{Color.wrap(Color.RED, '❌')} Changes requested by: {', '.join(changes_req)}")
-        
-        if len(effective_approvals) < pr_obj.approvals_required:
-            is_blocked = True
-            reasons.append(f"{Color.wrap(Color.RED, '❌')} Approvals: {len(effective_approvals)}/{pr_obj.approvals_required}")
-            if requested_lower:
-                reasons.append(f"  {Color.wrap(Color.YELLOW, '⚠')} Assigned reviewers: {', '.join(pr_obj.requested_reviewers)}")
-                if all_approvals:
-                    reasons.append(f"  {Color.wrap(Color.YELLOW, '⚠')} Approvals received from: {', '.join(all_approvals)}")
-            
-        if unresolved > 0:
-            is_blocked = True
-            reasons.append(f"⚠ {unresolved} unresolved threads")
-            
-        if is_blocked:
+        requested = {name.lower() for name in pr_obj.requested_reviewers}
+        approvals, blockers = pr_obj.approvals(), pr_obj.merge_blockers()
+        if requested and approvals and not any(name.lower() in requested for name in approvals):
+            print_info("⚠ Approval from non-assigned reviewer detected (Fallback active)")
+        if blockers:
             print(f"\n{Color.wrap(Color.BOLD, 'Merge Status: ')}{Color.wrap(Color.RED, 'BLOCKED')}")
             print("\nReasons:")
-            for r in reasons:
-                print(f"  {r}")
+            for reason in blockers:
+                print(f"  {Color.wrap(Color.RED, '❌')} {reason}")
+            if requested and len(approvals) < pr_obj.approvals_required:
+                print(f"  {Color.wrap(Color.YELLOW, '⚠')} Assigned reviewers: {', '.join(pr_obj.requested_reviewers)}")
             print_info(f"\nRun: {Color.wrap(Color.YELLOW, 'deep pr review ' + str(pr_id))} to resolve")
-            return
+            raise DeepCLIException(1)
 
         print_info(f"Merging PR #{pr_id}...")
         print_info(f"base: {pr_obj.base}")
         print_info(f"head: {pr_obj.head}")
 
         try:
-            # 1. Import commands
-            from deep.commands.checkout_cmd import run as checkout_run
-            from deep.commands.merge_cmd import run as merge_run
-            from deep.core.state import validate_repo_state
-
-            # 2. Checkout base branch
-            print_info(f"Stepping into base branch: {pr_obj.base}")
-            checkout_args = ns(target=pr_obj.base, branch=False, force=False, files=[])
-            checkout_run(checkout_args)
-
-            # 3. Perform real merge
-            print_info(f"Executing repository merge from {pr_obj.head}...")
-            merge_args = ns(branch=pr_obj.head, no_ff=False, message=None, files=[])
-            merge_run(merge_args)
-
-            # 4. State Validation
-            validate_repo_state(repo_root)
-
-            # 5. Update PR metadata only on success
-            pr_obj.status = "merged"
-            pr_obj.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
-            pr_obj.merged_at = pr_obj.updated_at
-            manager.save_pr(pr_obj)
-
-            # Auto Close Issue on Merge (Part 3)
+            manager.merge_pr(pr_id)
             if pr_obj.linked_issue:
-                from deep.core.issue import IssueManager
-                im = IssueManager(dg_dir)
-                issue = im.get_issue(pr_obj.linked_issue)
-                if issue:
-                    issue.status = "closed"
-                    im.add_timeline_event(issue.id, "closed_by_pr", pr=pr_obj.id)
-                    im.save_issue(issue)
-                    print_success(f"\u2714 Linked Issue #{issue.id} closed automatically")
-
-            print_success(f"\n\u2714 Merge completed successfully")
+                print_success(f"\u2714 Linked Issue #{pr_obj.linked_issue} closed automatically")
+            print_success("\n\u2714 Merge completed successfully")
             print_success(f"\u2714 PR #{pr_id} marked as merged")
 
         except Exception as e:
             print_error(f"\nMerge failed: {e}")
-            print_error("PR status remains 'open'. No metadata updated.")
+            print_error(f"PR #{pr_id} stays open. Resolve conflicts by merging '{pr_obj.base}' into '{pr_obj.head}' first.")
             raise DeepCLIException(1)
 
     elif cmd == "close":
@@ -572,7 +442,7 @@ def run(args) -> None:
             raise DeepCLIException(1)
 
         print(f"\n--- Start Discussion Thread (PR #{pr_id}) ---")
-        text = input("Message: ").strip()
+        text = (args.comment or input("Message: ")).strip()
         if not text:
             print_error("Comment cannot be empty.")
             return
@@ -599,7 +469,7 @@ def run(args) -> None:
             raise DeepCLIException(1)
 
         print(f"\n--- Reply to Thread #{tid} (PR #{pr_id}) ---")
-        text = input("Reply: ").strip()
+        text = (args.comment or input("Reply: ")).strip()
         if not text:
             print_error("Reply cannot be empty.")
             return
@@ -642,44 +512,45 @@ def run(args) -> None:
             print_error(f"PR #{pr_id} not found.")
             raise DeepCLIException(1)
             
-        print(f"\n{Color.wrap(Color.BOLD, f'--- Review PR #{pr.id}: {pr.title} ---')}\n")
+        status, comment = args.state, args.comment or ""
+        if not status:
+            print(f"\n{Color.wrap(Color.BOLD, f'--- Review PR #{pr.id}: {pr.title} ---')}\n")
         
-        # UX Boost: Review Command UX (Part 4)
-        if pr.requested_reviewers and author_name.lower() not in [r.lower() for r in pr.requested_reviewers]:
-            print(f"{Color.wrap(Color.YELLOW, '⚠ YOU ARE NOT AN ASSIGNED REVIEWER FOR THIS PR.')}")
-            anyway = input("Submit review anyway? [y/N]: ").strip().lower()
-            if anyway != 'y': return
+            # UX Boost: Review Command UX (Part 4)
+            if pr.requested_reviewers and author_name.lower() not in [r.lower() for r in pr.requested_reviewers]:
+                print(f"{Color.wrap(Color.YELLOW, '⚠ YOU ARE NOT AN ASSIGNED REVIEWER FOR THIS PR.')}")
+                anyway = input("Submit review anyway? [y/N]: ").strip().lower()
+                if anyway != 'y': return
 
-        current_review = pr.reviews.get(author_name)
-        if current_review:
-            print(f"{Color.wrap(Color.YELLOW, 'You already reviewed this PR:')} {current_review['status'].upper()}")
-            update = input("Update your review? [y/N]: ").strip().lower()
-            if update != 'y': return
+            current_review = pr.reviews.get(author_name)
+            if current_review:
+                print(f"{Color.wrap(Color.YELLOW, 'You already reviewed this PR:')} {current_review['status'].upper()}")
+                update = input("Update your review? [y/N]: ").strip().lower()
+                if update != 'y': return
 
-        # Smart Review UX (Part 6) - suggestions
-        if not pr.reviews and pr.unresolved_count == 0 and len(pr.commits) < 5:
-            print_info("Suggestion: This looks like a small, clean PR. Consider APPROVING.")
-        elif len(pr.commits) > 20 and not pr.body:
-            print_info("Suggestion: Large PR with no description. Consider CHANGES_REQUESTED.")
+            # Smart Review UX (Part 6) - suggestions
+            if not pr.reviews and pr.unresolved_count == 0 and len(pr.commits) < 5:
+                print_info("Suggestion: This looks like a small, clean PR. Consider APPROVING.")
+            elif len(pr.commits) > 20 and not pr.body:
+                print_info("Suggestion: Large PR with no description. Consider CHANGES_REQUESTED.")
 
-        print("\nSelect Action:")
-        print(f"1. {Color.wrap(Color.GREEN, 'Approve')}")
-        print(f"2. {Color.wrap(Color.RED, 'Request Changes')}")
-        print(f"3. {Color.wrap(Color.YELLOW, 'Comment Only')}")
+            print("\nSelect Action:")
+            print(f"1. {Color.wrap(Color.GREEN, 'Approve')}")
+            print(f"2. {Color.wrap(Color.RED, 'Request Changes')}")
+            print(f"3. {Color.wrap(Color.YELLOW, 'Comment Only')}")
         
-        choice = input("\nChoice [1-3]: ").strip()
-        status = "commented"
-        if choice == "1": status = "approved"
-        elif choice == "2": status = "changes_requested"
-        elif choice == "3": status = "commented"
-        else:
-            print_error("Invalid choice.")
-            return
+            choice = input("\nChoice [1-3]: ").strip()
+            if choice == "1": status = "approved"
+            elif choice == "2": status = "changes_requested"
+            elif choice == "3": status = "commented"
+            else:
+                print_error("Invalid choice.")
+                raise DeepCLIException(1)
 
-        comment = input("Review Comment (optional): ").strip()
+            comment = comment or input("Review Comment (optional): ").strip()
         if status == "changes_requested" and not comment:
             print_error("Comment required for requested changes.")
-            return
+            raise DeepCLIException(1)
 
         try:
             manager.add_review(pr.id, author_name, status, comment)

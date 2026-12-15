@@ -5,12 +5,10 @@ Smart, production-grade hybrid issue management engine.
 """
 
 from __future__ import annotations
-import json
 import os
 import sys
-import time
 import datetime
-from typing import Dict, Any, List, Optional
+from typing import Any
 from pathlib import Path
 
 from deep.core.config import Config
@@ -19,33 +17,6 @@ from deep.utils.ux import Color, print_error, print_success, print_info, print_w
 from deep.core.errors import DeepCLIException
 from deep.core.issue import IssueManager, Issue
 import deep.utils.network as net
-
-def get_description() -> str:
-    return """Hybrid Local-First Issue Tracking Engine.
-
-Seamlessly manage tasks and bugs locally with optional GitHub synchronization.
-Enjoy instant responsiveness and full offline support for deep work.
-"""
-
-def get_epilog() -> str:
-    return """\033[1mEXAMPLES:\033[0m
-
-  \033[1;34m⚓️ deep issue create\033[0m
-     Open a smart, interactive issue template to record a new bug or task.
-
-  \033[1;34m⚓️ deep issue list\033[0m
-     Display all local issues with high-contrast status and type colors.
-
-  \033[1;34m⚓️ deep issue show 12\033[0m
-     Display a detailed report, full description, and event timeline for issue #12.
-
-  \033[1;34m⚓️ deep issue sync\033[0m
-     Synchronize your local issues with the configured GitHub remote repository.
-
-  \033[1;34m⚓️ deep issue close 12\033[0m
-     Mark issue #12 as resolved in the local database.
-"""
-
 
 def get_author(repo_root: Path) -> str:
     """Get the current user name from config."""
@@ -117,7 +88,7 @@ def interactive_create(manager: IssueManager, repo_root: Path) -> Issue:
 
     author = get_author(repo_root)
     issue = manager.create_issue(title, description, itype, author)
-    manager.add_event(issue.id, author, "created", f"Issue created via CLI")
+    manager.add_event(issue.id, author, "created", "Issue created via CLI")
     
     # Optional GitHub Sync
     gh_repo = net.get_github_remote(repo_root)
@@ -129,12 +100,12 @@ def interactive_create(manager: IssueManager, repo_root: Path) -> Issue:
                 print_error("GitHub token (GH_TOKEN or DEEP_TOKEN) required for push.")
             else:
                 print_info("Pushing to GitHub...")
-                res = net.api_request(f"repos/{gh_repo}/issues", method="POST", data={
+                res = net.api_request(f"{gh_repo}/issues", method="POST", data={
                     "title": title,
                     "body": description
                 })
                 if res and isinstance(res, dict) and "html_url" in res:
-                    print_success(f"✔ GitHub Issue created")
+                    print_success("✔ GitHub Issue created")
                     print(f"  URL: {res['html_url']}")
                 else:
                     print_error("Failed to push to GitHub.")
@@ -223,7 +194,7 @@ def run(args: Any) -> None:
             print(f"Linked PRs: {', '.join(f'#{pr_id}' for pr_id in issue.linked_prs)}")
 
         if issue.events:
-            print(f"\nTimeline:")
+            print("\nTimeline:")
             for event in issue.events:
                 ts = event.get("timestamp", "")
                 if ts:
@@ -297,7 +268,7 @@ def run(args: Any) -> None:
             # (In a real system, we'd track a 'synced' boolean or github_id)
             if issue.status == "open":
                 print_info(f"Syncing #{issue.id}: {issue.title}...")
-                res = net.api_request(f"repos/{gh_repo}/issues", method="POST", data={
+                res = net.api_request(f"{gh_repo}/issues", method="POST", data={
                     "title": issue.title,
                     "body": issue.description or "Synced from Deep VCS"
                 })

@@ -7,7 +7,6 @@ Debug tooling for inspecting internal Deep state.
 from __future__ import annotations
 from deep.core.errors import DeepCLIException
 import sys
-from pathlib import Path
 
 from deep.core.repository import find_repo, DEEP_DIR
 from deep.storage.objects import read_object, Tree, Commit
@@ -44,7 +43,7 @@ def run_debug_tree(args) -> None:
             return
 
         for entry in obj.entries:
-            # Phase 7: Use repr() to make hidden characters visible
+            # repr() makes hidden characters visible
             name_display = repr(entry.name)
             print(f"{indent}{entry.mode} {entry.sha[:8]} {name_display}")
             

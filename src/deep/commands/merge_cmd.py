@@ -1,336 +1,146 @@
 """
 deep.commands.merge_cmd
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~
 Deep ``merge <branch>`` command implementation.
 
-Supports:
-- "Already up to date" (LCA == target)
-- Fast-forward merge (LCA == HEAD)
-- Basic 3-way merge with conflict detection
-- WAL-based crash recovery and proper locking
+Fast-forwards if the current branch has no commits of its own, otherwise makes
+a merge commit. On conflicts everything that merged cleanly is staged, the
+conflicting files get markers, and ``deep commit`` or ``deep merge --abort``
+finishes the merge.
 """
 
 from __future__ import annotations
-from deep.core.errors import DeepCLIException
 
-import os
 import sys
-import time
-import hashlib
 from pathlib import Path
+from typing import List
 
-from deep.storage.index import DeepIndex, DeepIndexEntry, read_index, write_index, read_index_no_lock, write_index_no_lock
-from deep.core.merge import find_lca, three_way_merge
-from deep.storage.objects import Blob, Commit, Tree, TreeEntry, read_object
-from deep.core.refs import (
-    get_branch,
-    get_current_branch,
-    resolve_head,
-    update_branch,
-)
-from deep.core.constants import DEEP_DIR
-from deep.core.repository import find_repo
-from deep.storage.transaction import TransactionManager
-from deep.core.config import Config
-from deep.core.telemetry import TelemetryCollector, Timer
 from deep.core.audit import AuditLog
+from deep.core.constants import DEEP_DIR
+from deep.core.errors import DeepCLIException, DeepError
 from deep.core.hooks import run_hook
-from deep.core.state import validate_repo_state
+from deep.core.identity import author_identity
+from deep.core.merge import MergeResult, find_lca, merge_commits
+from deep.core.refs import get_branch, get_current_branch, resolve_commit, resolve_head
+from deep.core.repository import (clear_merge_state, find_repo, read_pseudo_ref, switch_to_commit,
+                                  write_pseudo_ref)
+from deep.core.telemetry import TelemetryCollector, Timer
+from deep.core.worktree import build_tree, checkout_tree
+from deep.storage.index import FLAG_CONFLICT, make_entry, read_index_no_lock, write_index_no_lock
+from deep.storage.transaction import TransactionManager
+from deep.utils.utils import AtomicWriter
 
 
-def _restore_tree_to_workdir(
-    repo_root: Path,
-    objects_dir: Path,
-    tree: Tree,
-    index: DeepIndex,
-    prefix: str = "",
-) -> None:
-    """Restore a tree's blobs into the working directory and update index."""
-    for entry in tree.entries:
-        rel_path = entry.name if not prefix else f"{prefix}/{entry.name}"
-        obj = read_object(objects_dir, entry.sha)
-        if isinstance(obj, Blob):
-            file_path = repo_root / rel_path
-            file_path.parent.mkdir(parents=True, exist_ok=True)
-            file_path.write_bytes(obj.data)
-            stat = file_path.stat()
-            import struct
-            index.entries[rel_path] = DeepIndexEntry(
-                content_hash=entry.sha,
-                mtime_ns=stat.st_mtime_ns,
-                size=stat.st_size,
-                path_hash=struct.unpack(">Q", hashlib.sha256(rel_path.encode()).digest()[:8])[0]
-            )
-        elif isinstance(obj, Tree):
-            _restore_tree_to_workdir(repo_root, objects_dir, obj, index, prefix=rel_path)
+def _fail(message: str) -> DeepCLIException:
+    print(f"Deep: error: {message}", file=sys.stderr)
+    return DeepCLIException(1)
 
 
-def _get_tree_files(objects_dir: Path, tree_sha: str, prefix: str = "") -> dict[str, str]:
-    """Recursively collect all {rel_path: sha} from a tree."""
-    files = {}
-    tree = read_object(objects_dir, tree_sha)
-    if not isinstance(tree, Tree):
-        return {}
-    for entry in tree.entries:
-        rel_path = f"{prefix}/{entry.name}" if prefix else entry.name
-        if entry.mode == "40000":
-            files.update(_get_tree_files(objects_dir, entry.sha, rel_path))
-        else:
-            files[rel_path] = entry.sha
-    return files
+def abort(repo_root: Path) -> None:
+    """Give up a conflicted merge and return to the commit before it."""
+    dg_dir = repo_root / DEEP_DIR
+    with TransactionManager(dg_dir) as tx:
+        head = resolve_head(dg_dir)
+        if not read_pseudo_ref(dg_dir, "MERGE_HEAD") or not head:
+            raise _fail("there is no merge to abort (MERGE_HEAD missing).")
+        print("Aborting merge: resetting working directory and index to HEAD.")
+        switch_to_commit(repo_root, tx, "reset-hard", head, details="merge --abort", force=True,
+                         save_orig_head=False)
+        clear_merge_state(dg_dir)
 
 
-def _apply_tree_to_workdir(
-    repo_root: Path,
-    objects_dir: Path,
-    target_files: dict[str, str],
-    current_index: DeepIndex,
-) -> DeepIndex:
-    """Apply a set of tree files to the working directory and return new index."""
-    # Remove files in current index not in target
-    for p in [p for p in current_index.entries if p not in target_files]:
-        full = repo_root / p
-        if full.exists():
-            full.unlink()
-            parent = full.parent
-            while parent != repo_root:
-                try:
-                    parent.rmdir()
-                except OSError:
-                    break
-                parent = parent.parent
-
-    # Write target files
-    new_index = DeepIndex()
-    for p, sha in target_files.items():
-        full = repo_root / p
-        full.parent.mkdir(parents=True, exist_ok=True)
-        obj = read_object(objects_dir, sha)
-        if hasattr(obj, "data"):
-            full.write_bytes(obj.data)
-        else:
-            full.write_bytes(obj.serialize_content())
-        stat = full.stat()
-        import struct
-        new_index.entries[p] = DeepIndexEntry(
-            content_hash=sha, 
-            mtime_ns=stat.st_mtime_ns,
-            size=stat.st_size, 
-            path_hash=struct.unpack(">Q", hashlib.sha256(p.encode()).digest()[:8])[0]
-        )
-    return new_index
+def stop_with_conflicts(repo_root: Path, tx: TransactionManager, result: MergeResult,
+                        merge_head: str, message: str, label: str) -> None:
+    """Put a conflicted merge into the index and the working directory."""
+    dg_dir = repo_root / DEEP_DIR
+    tx.begin("merge-conflict", details=message)
+    index = checkout_tree(repo_root, result.working_files(), read_index_no_lock(dg_dir))
+    for conflict in result.conflicts:
+        entry = conflict.ours or conflict.theirs
+        if entry:
+            index.entries[conflict.path] = make_entry(conflict.path, entry[1], entry[0],
+                                                      extra_flags=FLAG_CONFLICT)
+    write_index_no_lock(dg_dir, index)
+    listing = "\n".join(f"#\t{c.path}" for c in result.conflicts)
+    with AtomicWriter(dg_dir / "MERGE_MSG", mode="w") as aw:
+        aw.write(f"{message}\n\n# Conflicts:\n{listing}\n")
+    write_pseudo_ref(dg_dir, "MERGE_HEAD", merge_head)
+    tx.commit()
+    for conflict in result.conflicts:
+        print(conflict.describe(label), file=sys.stderr)
+    print(f"Deep: CONFLICT in: {', '.join(c.path for c in result.conflicts)}", file=sys.stderr)
+    print("Deep: fix conflicts, run 'deep add <file>' for each, and then run 'deep commit'.\n"
+          "Deep: to give up, run 'deep merge --abort'.", file=sys.stderr)
 
 
-def run(args) -> None:  # type: ignore[no-untyped_def]
+def run(args) -> None:
     """Execute the ``merge`` command."""
     try:
         repo_root = find_repo()
     except FileNotFoundError as exc:
-        print(f"Deep: error: {exc}", file=sys.stderr)
-        raise DeepCLIException(1)
+        raise _fail(str(exc))
 
     dg_dir = repo_root / DEEP_DIR
     objects_dir = dg_dir / "objects"
-    target_branch = args.branch
-
-    # Resolve current HEAD.
-    head_sha = resolve_head(dg_dir)
-    if head_sha is None:
-        print("Deep: error: no commits on current branch.", file=sys.stderr)
-        raise DeepCLIException(1)
-
-    # Handle --abort
-    is_abort = getattr(args, "abort", False)
-    if is_abort:
-        print("Aborting merge: resetting working directory and index to HEAD.")
-        from deep.commands.reset_cmd import run as reset_run
-        reset_args = type('Namespace', (), {'commit': 'HEAD', 'hard': True, 'soft': False})()
-        reset_run(reset_args)
+    if getattr(args, "abort", False):
+        abort(repo_root)
         return
+    if resolve_head(dg_dir) is None:
+        raise _fail("no commits on current branch.")
+    revision = args.branch
+    if not revision:
+        raise _fail("merge branch required unless using --abort.")
 
-    if not target_branch:
-        print("Deep: error: merge branch required unless using --abort.", file=sys.stderr)
-        raise DeepCLIException(1)
-
-    # 1. Dirty check (REQUIRED for safety)
-    from deep.core.status import compute_status
-    status = compute_status(repo_root)
-    if status.staged_new or status.staged_modified or status.staged_deleted or status.modified or status.deleted:
-        print("Deep: error: working directory not clean. Please commit or stash your changes.", file=sys.stderr)
-        raise DeepCLIException(1)
-
-    # 2. Resolve target branch.
-    from deep.core.refs import resolve_revision
-    target_sha = resolve_revision(dg_dir, target_branch)
-    if target_sha is None:
-        print(f"Deep: error: revision '{target_branch}' not found.", file=sys.stderr)
-        raise DeepCLIException(1)
-
-    if head_sha == target_sha:
-        print("Already up to date.")
-        return
-
-    # 3. Find LCA.
-    lca_sha = find_lca(objects_dir, head_sha, target_sha)
-    if lca_sha == target_sha:
-        print("Already up to date.")
-        return
-
-    no_ff = getattr(args, "no_ff", False)
-
-    with TransactionManager(dg_dir) as tm:
-        telemetry = TelemetryCollector(dg_dir)
-        audit = AuditLog(dg_dir)
-        config = Config(repo_root)
-        author_name = config.get("user.name", "Deep User")
-        
-        with Timer(telemetry, "merge"):
-            current_branch = get_current_branch(dg_dir)
-
-            # Case A: Fast-forward.
-            if lca_sha == head_sha and not no_ff:
-                tm.begin(
-                    operation="merge",
-                    details=f"fast-forward merge {target_branch}",
-                    target_object_id=target_sha,
-                    branch_ref=f"refs/heads/{current_branch}" if current_branch else "HEAD",
-                    previous_commit_sha=head_sha,
-                )
-                print(f"Updating {head_sha[:7]}..{target_sha[:7]}")
-                print("Fast-forward")
-
-                target_commit = read_object(objects_dir, target_sha)
-                target_files = _get_tree_files(objects_dir, target_commit.tree_sha)
-                current_index = read_index_no_lock(dg_dir)
-
-                new_index = _apply_tree_to_workdir(repo_root, objects_dir, target_files, current_index)
-                write_index_no_lock(dg_dir, new_index)
-
-                # Crash hook: before ref update
-                if os.environ.get("DEEP_CRASH_TEST") == "MERGE_BEFORE_REF_UPDATE":
-                    raise BaseException("Deep: simulated crash before ref update")
-
-                if current_branch:
-                    update_branch(dg_dir, current_branch, target_sha)
-                else:
-                    from deep.core.refs import update_head
-                    update_head(dg_dir, target_sha)
-
-                tm.commit()
-                validate_repo_state(repo_root)
-                audit.record(author_name, "merge", ref=current_branch or "HEAD", details=f"FF merged {target_branch}")
-                run_hook(dg_dir, "post-merge", args=[target_sha])
-                return
-
-            # Case B: True merge — 3-way.
-            head_commit = read_object(objects_dir, head_sha)
-            target_commit = read_object(objects_dir, target_sha)
-            lca_commit = read_object(objects_dir, lca_sha) if lca_sha else None
-            base_tree_sha = lca_commit.tree_sha if isinstance(lca_commit, Commit) else None
-
-            merged_tree_sha, conflicts = three_way_merge(
-                objects_dir, base_tree_sha, head_commit.tree_sha, target_commit.tree_sha,
-            )
-
-            if conflicts:
-                print(f"Deep: CONFLICT in: {', '.join(conflicts)}", file=sys.stderr)
-                # Write conflict markers to working directory
-                for conflict_name in conflicts:
-                    _write_conflict_markers(repo_root, objects_dir, conflict_name,
-                                            head_commit.tree_sha, target_commit.tree_sha, base_tree_sha)
-                # Write MERGE_HEAD so commit creates a proper merge commit
-                merge_head_path = dg_dir / "MERGE_HEAD"
-                merge_head_path.write_text(target_sha + "\n", encoding="utf-8")
-                print("Deep: fix conflicts and then run 'deep commit'.", file=sys.stderr)
-                raise DeepCLIException(1)
-
-            merge_commit = Commit(
-                tree_sha=merged_tree_sha,
-                parent_shas=[head_sha, target_sha],
-                message=f"Merge branch '{target_branch}' into {current_branch or 'HEAD'}",
-                timestamp=int(time.time()),
-            )
-            merge_commit_sha = merge_commit.write(objects_dir)
-
-            tm.begin(
-                operation="merge",
-                details=f"3-way merge {target_branch}",
-                target_object_id=merge_commit_sha,
-                branch_ref=f"refs/heads/{current_branch}" if current_branch else "HEAD",
-                previous_commit_sha=head_sha,
-            )
-
-            target_files = _get_tree_files(objects_dir, merged_tree_sha)
-            current_index = read_index_no_lock(dg_dir)
-            new_index = _apply_tree_to_workdir(repo_root, objects_dir, target_files, current_index)
-            write_index_no_lock(dg_dir, new_index)
-
-            # Crash hook: before ref update
-            if os.environ.get("DEEP_CRASH_TEST") == "MERGE_BEFORE_REF_UPDATE":
-                raise BaseException("Deep: simulated crash before ref update")
-
-            if current_branch:
-                update_branch(dg_dir, current_branch, merge_commit_sha)
-            else:
-                from deep.core.refs import update_head
-                update_head(dg_dir, merge_commit_sha)
-
-            tm.commit()
-            validate_repo_state(repo_root)
-            audit.record(author_name, "merge", ref=current_branch or "HEAD", details=f"merged {target_branch}")
-            run_hook(dg_dir, "post-merge", args=[merge_commit_sha])
-    
-            print(f"Deep: merge made by 3-way merge: {merge_commit_sha[:7]}")
-
-
-def _is_binary(data: bytes) -> bool:
-    return b'\x00' in data
-
-def _write_conflict_markers(
-    repo_root: Path,
-    objects_dir: Path,
-    name: str,
-    ours_tree_sha: str,
-    theirs_tree_sha: str,
-    base_tree_sha: str | None,
-) -> None:
-    """Write conflict markers for a conflicting file into the working directory."""
-    from deep.core.merge import _tree_entries_map_full
-
-    ours_map = _tree_entries_map_full(objects_dir, ours_tree_sha)
-    theirs_map = _tree_entries_map_full(objects_dir, theirs_tree_sha)
-    base_map = _tree_entries_map_full(objects_dir, base_tree_sha) if base_tree_sha else {}
-
-    def _get_raw_content(entries_map: dict, file_name: str) -> bytes | None:
-        entry = entries_map.get(file_name)
-        if not entry:
-            return None
+    with TransactionManager(dg_dir) as tx, Timer(TelemetryCollector(dg_dir), "merge"):
+        if read_pseudo_ref(dg_dir, "MERGE_HEAD"):
+            raise _fail("a merge is already in progress. Commit it or run 'deep merge --abort'.")
+        head = str(resolve_head(dg_dir))
         try:
-            obj = read_object(objects_dir, entry.sha)
-            if isinstance(obj, Blob):
-                return obj.data
-        except Exception:
-            pass
-        return None
+            target = resolve_commit(dg_dir, revision)
+        except DeepError:
+            raise _fail(f"revision '{revision}' not found.")
 
-    ours_raw = _get_raw_content(ours_map, name)
-    theirs_raw = _get_raw_content(theirs_map, name)
+        from deep.core.status import compute_status
+        if compute_status(repo_root, index=read_index_no_lock(dg_dir)).is_dirty:
+            raise _fail("working directory not clean. Please commit or stash your changes.")
 
-    if (ours_raw and _is_binary(ours_raw)) or (theirs_raw and _is_binary(theirs_raw)):
-        print(f"Deep: error: cannot merge binary file {name}", file=sys.stderr)
-        raise DeepCLIException(1)
+        base = find_lca(objects_dir, head, target)
+        if base == target:
+            print("Already up to date.")
+            return
+        branch = get_current_branch(dg_dir)
 
-    ours_content = ours_raw.decode("utf-8", errors="replace") if ours_raw else ""
-    theirs_content = theirs_raw.decode("utf-8", errors="replace") if theirs_raw else ""
+        if base == head and not getattr(args, "no_ff", False):
+            print(f"Updating {head[:7]}..{target[:7]}")
+            switch_to_commit(repo_root, tx, "merge", target, details=f"fast-forward merge {revision}",
+                             crash_point="MERGE_BEFORE_REF_UPDATE")
+            print("Fast-forward")
+            merged = target
+        else:
+            if base is None and not getattr(args, "allow_unrelated", False):
+                raise _fail("refusing to merge unrelated histories "
+                            "(use --allow-unrelated-histories if this is intended).")
+            kind = "branch" if get_branch(dg_dir, revision) else "commit"
+            message = getattr(args, "message", None) or \
+                f"Merge {kind} '{revision}' into {branch or 'HEAD'}"
+            result = merge_commits(objects_dir, head, target)
+            if result.conflicts:
+                stop_with_conflicts(repo_root, tx, result, target, message, revision)
+                raise DeepCLIException(1)
+            merged = create_merge_commit(repo_root, result, [head, target], message)
+            switch_to_commit(repo_root, tx, "merge", merged, details=f"3-way merge {revision}",
+                             crash_point="MERGE_BEFORE_REF_UPDATE")
+            print(f"Deep: merge made by 3-way merge: {merged[:7]}")
 
-    conflict_content = (
-        f"<<<<<<< OURS\n"
-        f"{ours_content}"
-        f"=======\n"
-        f"{theirs_content}"
-        f">>>>>>> THEIRS\n"
-    )
+    AuditLog(dg_dir).record(author_identity(repo_root)[0], "merge", ref=branch or "HEAD", sha=merged,
+                            details=f"merged {revision}")
+    run_hook(dg_dir, "post-merge", args=[merged])
 
-    file_path = repo_root / name
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    file_path.write_text(conflict_content, encoding="utf-8")
+
+def create_merge_commit(repo_root: Path, result: MergeResult, parents: List[str], message: str) -> str:
+    from deep.commands.commit_cmd import make_commit
+
+    objects_dir = repo_root / DEEP_DIR / "objects"
+    name, email = author_identity(repo_root, warn=True)
+    tree = build_tree(objects_dir, result.files)
+    return make_commit(objects_dir, tree, parents, message, f"{name} <{email}>").write(objects_dir)

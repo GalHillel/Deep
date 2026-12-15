@@ -8,7 +8,6 @@ from __future__ import annotations
 from deep.core.errors import DeepCLIException
 
 import sys
-from pathlib import Path
 
 from deep.core.config import Config
 from deep.core.repository import find_repo

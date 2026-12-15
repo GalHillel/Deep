@@ -1,53 +1,79 @@
 """
 deep.commands.reset_cmd
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Deep ``reset [--hard|--soft] <commit>`` command implementation.
+~~~~~~~~~~~~~~~~~~~~~~~
+Deep ``reset`` command implementation.
 
-Moves HEAD (and the current branch) to the specified commit.
-With ``--hard``, also resets the index and working directory.
-Uses WAL-based crash recovery and proper locking.
+``reset [--hard|--soft] [<commit>]`` moves the current branch to a commit. The
+default also resets the index, and ``--hard`` the working directory as well,
+discarding local changes.
+
+``reset [<commit>] <path>...`` only takes the paths out of the index again. The
+branch and the files stay as they are.
 """
 
 from __future__ import annotations
-from deep.core.errors import DeepCLIException
 
 import os
 import sys
-import hashlib
-import struct
 from pathlib import Path
+from typing import List
 
-from deep.storage.index import (
-    DeepIndex,
-    DeepIndexEntry,
-    read_index,
-    read_index_no_lock,
-    write_index,
-    write_index_no_lock,
-)
-from deep.storage.objects import Blob, Commit, Tree, read_object
-from deep.core.refs import get_current_branch, update_branch, update_head, resolve_revision
 from deep.core.constants import DEEP_DIR
-from deep.core.repository import find_repo
+from deep.core.errors import DeepCLIException, DeepError
+from deep.core.refs import (get_current_branch, resolve_commit, resolve_head, resolve_revision,
+                            update_branch, update_head)
+from deep.core.repository import (_get_tree_files, clear_merge_state, find_repo, switch_to_commit,  # noqa: F401
+                                  write_pseudo_ref)
+from deep.core.worktree import commit_files, entry_matches
+from deep.storage.index import DeepIndex, make_entry, read_index_no_lock, write_index_no_lock
 from deep.storage.transaction import TransactionManager
 
 
-def _get_tree_files(objects_dir: Path, tree_sha: str, prefix: str = "") -> dict[str, str]:
-    """Recursively collect all {rel_path: sha} from a tree."""
-    files = {}
-    obj = read_object(objects_dir, tree_sha)
-    if not isinstance(obj, Tree):
-        return {}
-    for entry in obj.entries:
-        rel_path = f"{prefix}/{entry.name}" if prefix else entry.name
-        if entry.mode == "40000":
-            files.update(_get_tree_files(objects_dir, entry.sha, rel_path))
+def _is_tracked(repo_root: Path, argument: str) -> bool:
+    """Whether the index has this path, or files below it."""
+    try:
+        rel = Path(os.path.abspath(argument)).relative_to(repo_root).as_posix()
+    except ValueError:
+        return False
+    dg_dir = repo_root / DEEP_DIR
+    head = resolve_head(dg_dir)
+    known = {*read_index_no_lock(dg_dir).entries, *(commit_files(dg_dir / "objects", head) if head else ())}
+    return any(p == rel or p.startswith(rel + "/") for p in known)
+
+
+def _unstage(repo_root: Path, tx: TransactionManager, revision: str, paths: List[str]) -> None:
+    """Give the index entries of *paths* the version they have in *revision*."""
+    dg_dir = repo_root / DEEP_DIR
+    committed = commit_files(dg_dir / "objects", resolve_commit(dg_dir, revision)) if resolve_head(dg_dir) else {}
+    index = read_index_no_lock(dg_dir)
+    selected = set()
+    for argument in paths:
+        try:
+            rel = Path(os.path.abspath(argument)).relative_to(repo_root).as_posix()
+        except ValueError:
+            raise DeepError(f"path '{argument}' is outside repository.")
+        matches = [p for p in {*committed, *index.entries} if rel == "." or p == rel or p.startswith(rel + "/")]
+        if not matches:
+            raise DeepError(f"'{argument}' is neither a commit nor a file that Deep tracks.")
+        selected.update(matches)
+
+    tx.begin("reset_paths", details=" ".join(paths))
+    changed = 0
+    for path in selected:
+        old, new = index.entries.get(path), committed.get(path)
+        if new is None:
+            del index.entries[path]
+        elif old is not None and (old.mode, old.content_hash) == new and not old.conflicted:
+            continue
         else:
-            files[rel_path] = entry.sha
-    return files
+            index.entries[path] = make_entry(path, new[1], new[0])
+        changed += 1
+    write_index_no_lock(dg_dir, index)
+    tx.commit()
+    print(f"Deep: unstaged {changed} file{'' if changed == 1 else 's'}.")
 
 
-def run(args) -> None:  # type: ignore[no-untyped_def]
+def run(args) -> None:
     """Execute the ``reset`` command."""
     try:
         repo_root = find_repo()
@@ -56,104 +82,67 @@ def run(args) -> None:  # type: ignore[no-untyped_def]
         raise DeepCLIException(1)
 
     dg_dir = repo_root / DEEP_DIR
-    objects_dir = dg_dir / "objects"
-    raw_target = args.commit
+    mode = "soft" if getattr(args, "soft", False) else "hard" if getattr(args, "hard", False) else "mixed"
+    revision = args.commit or "HEAD"
+    paths = list(getattr(args, "paths", None) or [])
+    separator = "--" in sys.argv[1:]
 
-    # Modes: default is --mixed if neither --soft nor --hard is provided.
-    mode = "mixed"
-    if getattr(args, "soft", False):
-        mode = "soft"
-    elif getattr(args, "hard", False):
-        mode = "hard"
-
-    target_sha = resolve_revision(dg_dir, raw_target)
-    if not target_sha:
-        print(f"Deep: error: commit '{raw_target}' does not exist.", file=sys.stderr)
-        raise DeepCLIException(1)
-
-    try:
-        commit_obj = read_object(objects_dir, target_sha)
-    except (ValueError, FileNotFoundError):
-        print(f"Deep: error: commit {target_sha} not found.", file=sys.stderr)
-        raise DeepCLIException(1)
-    if not isinstance(commit_obj, Commit):
-        print(f"Deep: error: '{target_sha}' is not a commit.", file=sys.stderr)
-        raise DeepCLIException(1)
-
-    target_files = _get_tree_files(objects_dir, commit_obj.tree_sha)
-
-    with TransactionManager(dg_dir) as tm:
-        previous_head = resolve_revision(dg_dir, "HEAD")
-        branch = get_current_branch(dg_dir)
-
-        tm.begin(
-            operation=f"reset-{mode}",
-            details=f"reset {mode} to {raw_target}",
-            target_object_id=target_sha,
-            branch_ref=f"refs/heads/{branch}" if branch else "HEAD",
-            previous_commit_sha=previous_head or "",
-        )
+    with TransactionManager(dg_dir) as tx:
+        # The first word may be a commit or a file. Moving the branch when a file
+        # was meant would be bad, so a word that is both is refused.
+        if args.commit and args.commit != "HEAD" or paths:
+            is_commit = resolve_revision(dg_dir, revision) is not None
+            if separator and not paths or not is_commit and (paths or os.path.lexists(revision)
+                                                             or _is_tracked(repo_root, revision)):
+                paths, revision = [revision, *paths], "HEAD"
+            elif is_commit and not paths and os.path.lexists(revision):
+                raise DeepError(f"'{revision}' is both a commit and a file. Write 'deep reset -- {revision}' "
+                                f"for the file or 'deep reset {revision}~0' for the commit.")
+        if paths:
+            if mode != "mixed":
+                raise DeepError(f"--{mode} works on a whole commit, not on single files")
+            _unstage(repo_root, tx, revision, paths)
+            return
+        try:
+            target = resolve_commit(dg_dir, revision)
+        except DeepError:
+            print(f"Deep: error: commit '{revision}' does not exist.", file=sys.stderr)
+            raise DeepCLIException(1)
 
         if mode == "hard":
-            # 1. Clear current items in index from workdir
-            current_index = read_index_no_lock(dg_dir)
-            for p in current_index.entries:
-                full = repo_root / p
-                if full.exists():
-                    full.unlink()
-                    parent = full.parent
-                    while parent != repo_root:
-                        try:
-                            parent.rmdir()
-                        except OSError:
-                            break
-                        parent = parent.parent
-
-            # 2. Restore target tree to workdir and build new index
-            new_index = DeepIndex()
-            for p, sha in target_files.items():
-                full = repo_root / p
-                full.parent.mkdir(parents=True, exist_ok=True)
-                obj = read_object(objects_dir, sha)
-                if isinstance(obj, Blob):
-                    full.write_bytes(obj.data)
-                else:
-                    # Fallback for non-blob objects in tree (e.g. submodules/links)
-                    full.write_bytes(obj.serialize_content())
-                stat = full.stat()
-                new_index.entries[p] = DeepIndexEntry(
-                    content_hash=sha, 
-                    mtime_ns=stat.st_mtime_ns,
-                    size=stat.st_size, 
-                    path_hash=struct.unpack(">Q", hashlib.sha256(p.encode()).digest()[:8])[0]
-                )
-            write_index_no_lock(dg_dir, new_index)
-            print(f"Deep: HEAD is now at {target_sha[:7]} (hard reset)")
-
-        elif mode == "mixed":
-            # Resets index but NOT working tree
-            new_index = DeepIndex()
-            for p, sha in target_files.items():
-                new_index.entries[p] = DeepIndexEntry(
-                    content_hash=sha, 
-                    mtime_ns=0,
-                    size=0, 
-                    path_hash=struct.unpack(">Q", hashlib.sha256(p.encode()).digest()[:8])[0]
-                )
-            write_index_no_lock(dg_dir, new_index)
-            print(f"Deep: HEAD is now at {target_sha[:7]} (mixed reset)")
-
-        else:  # soft
-            print(f"Deep: HEAD is now at {target_sha[:7]} (soft reset)")
-
-        # Crash hook
-        if os.environ.get("DEEP_CRASH_TEST") == "RESET_BEFORE_REF_UPDATE":
-            raise BaseException("Deep: simulated crash before ref update")
-
-        # Update HEAD/Branch
-        if branch:
-            update_branch(dg_dir, branch, target_sha)
+            switch_to_commit(repo_root, tx, "reset-hard", target, details=f"reset hard to {revision}",
+                             force=True, crash_point="RESET_BEFORE_REF_UPDATE")
+            clear_merge_state(dg_dir)
         else:
-            update_head(dg_dir, target_sha)
-
-        tm.commit()
+            branch = get_current_branch(dg_dir)
+            previous = resolve_head(dg_dir)
+            old_index = read_index_no_lock(dg_dir)
+            if mode == "soft" and old_index.conflicts():
+                raise DeepError("cannot do a soft reset in the middle of a merge")
+            tx.begin(
+                operation=f"reset-{mode}",
+                details=f"reset {mode} to {revision}",
+                target_object_id=target,
+                branch_ref=f"refs/heads/{branch}" if branch else "HEAD",
+                previous_commit_sha=previous or "",
+            )
+            if mode == "mixed":
+                index = DeepIndex()
+                for path, (file_mode, sha) in commit_files(dg_dir / "objects", target).items():
+                    old = old_index.entries.get(path)
+                    same = (old is not None and (old.mode, old.content_hash) == (file_mode, sha)
+                            and not old.conflicted
+                            and (old.skip_worktree or entry_matches(repo_root, path, old, old_index)))
+                    index.entries[path] = old if same else make_entry(path, sha, file_mode)
+                write_index_no_lock(dg_dir, index)
+                clear_merge_state(dg_dir)
+            if os.environ.get("DEEP_CRASH_TEST") == "RESET_BEFORE_REF_UPDATE":
+                raise BaseException("Deep: simulated crash before ref update")
+            if previous:
+                write_pseudo_ref(dg_dir, "ORIG_HEAD", previous)
+            if branch:
+                update_branch(dg_dir, branch, target)
+            else:
+                update_head(dg_dir, target)
+            tx.commit()
+    print(f"Deep: HEAD is now at {target[:7]} ({mode} reset)")
