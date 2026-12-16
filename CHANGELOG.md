@@ -21,6 +21,8 @@ version may change commands or the storage format; a migration will be provided.
 - SSH on Windows uses the OpenSSH of Windows. Deep preferred the copy that comes
   with Git for Windows before.
 - `deep show` and `deep diff` in a partial clone fetch all missing files at once.
+- A command waits 30 seconds for another one that uses the index or the branch, as
+  it did for the repository. It was 10.
 
 ### Fixed
 

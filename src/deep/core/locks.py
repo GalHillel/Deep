@@ -260,7 +260,7 @@ class BranchLock(BaseLock):
 
     level = 200
 
-    def __init__(self, dg_dir: Path, branch_name: str, timeout: float = 10.0):
+    def __init__(self, dg_dir: Path, branch_name: str, timeout: float = 30.0):
         super().__init__(dg_dir / "refs" / "heads" / f"{branch_name}.lock", timeout)
 
 
@@ -269,7 +269,7 @@ class IndexLock(BaseLock):
 
     level = 300
 
-    def __init__(self, dg_dir: Path, timeout: float = 10.0):
+    def __init__(self, dg_dir: Path, timeout: float = 30.0):
         super().__init__(dg_dir / "index.lock", timeout)
         self.dg_dir = dg_dir
 
