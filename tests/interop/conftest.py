@@ -48,6 +48,7 @@ class _Backend(http.server.BaseHTTPRequestHandler):
 
     def _serve(self):
         path, _, query = self.path.partition("?")
+        self.server.requests = getattr(self.server, "requests", 0) + 1
         if self.server.token and self.headers.get("Authorization") != self.server.token:
             self.send_response(401)
             self.end_headers()

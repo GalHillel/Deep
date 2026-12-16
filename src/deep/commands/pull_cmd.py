@@ -13,7 +13,7 @@ from deep.core.config import Config
 from deep.core.constants import DEEP_DIR
 from deep.core.errors import DeepCLIException, DeepError
 from deep.core.refs import get_current_branch, is_ancestor, resolve_head
-from deep.core.repository import find_repo, read_pseudo_ref, switch_to_commit
+from deep.core.repository import find_repo, require_no_operation, switch_to_commit
 from deep.network.auth import sanitize_url_for_logging
 from deep.network.client import get_remote_client
 from deep.network.remote import fetch_remote, resolve_remote, upstream_branch
@@ -38,8 +38,7 @@ def run(args) -> None:
     branch = args.branch or (upstream_branch(config, current) if current else None)
     if not branch:
         raise _fail("could not determine branch to pull. Specify a branch.")
-    if read_pseudo_ref(dg_dir, "MERGE_HEAD"):
-        raise _fail("a merge is in progress. Commit it or run 'deep merge --abort' first.")
+    require_no_operation(dg_dir)
 
     shown = sanitize_url_for_logging(url)
     print(f"Pulling '{branch}' from {shown}...")

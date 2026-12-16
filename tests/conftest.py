@@ -58,7 +58,7 @@ def clean_process_state():
     yield
     from deep.core import runtime_guard
     from deep.utils.logger import shutdown_logging
-    runtime_guard.deactivate()
+    runtime_guard._active = False  # only tests do this: they run git to compare
     shutdown_logging()  # open log files cannot be deleted on Windows
     os.chdir(cwd)
 

@@ -14,7 +14,7 @@ from deep.core.diff import print_changes, tree_changes
 from deep.core.errors import DeepCLIException
 from deep.core.refs import resolve_revision
 from deep.core.repository import find_repo
-from deep.storage.objects import Blob, Commit, Tag, Tree, read_object
+from deep.storage.objects import Blob, Commit, Tag, Tree, read_object, read_shallow
 from deep.utils.utils import format_date
 from deep.utils.ux import Color
 
@@ -53,7 +53,8 @@ def show_object(dg_dir: Path, sha: str) -> None:
         for line in obj.message.splitlines():
             print(f"    {line}")
         print()
-        parent = obj.parent_shas[0] if obj.parent_shas else None
+        # The oldest commits of a shallow clone are shown like first commits.
+        parent = obj.parent_shas[0] if obj.parent_shas and sha not in read_shallow(dg_dir) else None
         print_changes(tree_changes(dg_dir, parent, sha))
     elif isinstance(obj, Tree):
         print(Color.wrap(Color.YELLOW, f"tree {sha}") + "\n")

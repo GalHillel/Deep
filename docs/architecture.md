@@ -27,7 +27,7 @@ Calls go downwards. `web/` and `commands/` are two front ends of the same core.
 ```
 .deep/
 ├── HEAD                     "ref: refs/heads/main", or a commit ID
-├── ORIG_HEAD, MERGE_HEAD, MERGE_MSG
+├── ORIG_HEAD, MERGE_HEAD, CHERRY_PICK_HEAD, REVERT_HEAD, PICK_ONTO, MERGE_MSG
 ├── config                   INI
 ├── index                    staging area
 ├── txlog                    write-ahead log
@@ -50,7 +50,8 @@ exactly as in Git:
 ID = SHA-1("<type> <size>\0<content>")
 ```
 
-so the same content has the same ID in both systems. Parsing is lossless: headers
+so the same content has the same ID in both systems, and so does a commit with the
+same author, time and message. Parsing is lossless: headers
 Deep does not interpret, such as a GPG signature, are kept, and an unmodified
 object serialises to the bytes it came from.
 
@@ -141,7 +142,7 @@ packs, which rules out deadlocks.
 ## The working directory
 
 Everything that rewrites files goes through `core/worktree.checkout_tree`:
-checkout, reset, merge, rebase, stash, pull and recovery. It computes the changes
+checkout, reset, merge, rebase, cherry-pick, revert, stash, pull and recovery. It computes the changes
 first, refuses if one would overwrite a local edit or an untracked file, and then
 writes each file atomically.
 
@@ -166,6 +167,9 @@ If branches were merged into each other before, there can be several best
 ancestors. They are first merged into one virtual ancestor, as in Git's
 recursive strategy.
 
+A cherry-pick is the same three-way merge with the parent of the commit as the
+ancestor, and a revert has the commit as the ancestor and its parent as "theirs".
+
 Lines are matched with patience diff: lines that occur once in both files are
 matched by their longest increasing subsequence, and the gaps are solved
 recursively.
@@ -189,8 +193,26 @@ Pushing sends `old new ref` with a pack. The server compares `old` with its
 current value, so two people cannot overwrite each other. Deep reports success
 only when the server confirmed the reference.
 
-HTTPS uses `urllib`. SSH starts the system's `ssh`. Deep never starts `git`;
-`core/runtime_guard.py` turns an attempt into an error.
+HTTPS uses `urllib`. SSH starts the system's `ssh`.
+
+## Independence from Git
+
+Deep shares formats with Git, not code. It starts these programs only: its own
+Python (`server`, `benchmark`, `sandbox`, Python hooks), `ssh`, your editor, and
+the hooks and pipelines you write. Three things keep it that way:
+
+- `core/runtime_guard.py` listens to every process the `deep` command starts and
+  turns an attempt to run `git` or another version control program into an
+  error. Nothing in the program switches it off.
+- `tests/audit` runs on each system with a trap named `git` on the PATH.
+- The **Git Independence** job (`tools/git_independence`) installs the built wheel
+  on a machine without Git and uses all of Deep there, against a Git server on
+  another machine, over HTTPS and SSH, with failures and killed processes. `strace`
+  and Python's audit hooks record every program and module. A release is not
+  published if this job fails.
+
+A real Git is used in tests as the reference to compare with, and in
+`tools/compare_with_git.py` to compare speed. Neither is part of the package.
 
 ## Cleaning up
 

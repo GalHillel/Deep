@@ -129,7 +129,7 @@ def test_p2p_discovery_and_sync(repo_a: Path, repo_b: Path):
         # Verify object exists in B
         obj_b = read_object(repo_b / DEEP_DIR / "objects", sha_b)
         assert isinstance(obj_b, Commit)
-        assert obj_b.message == "commit from A"
+        assert obj_b.message == "commit from A\n"
         
     finally:
         engine_a.stop()

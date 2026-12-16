@@ -57,7 +57,7 @@ def run(args) -> None:
         if getattr(args, "annotate", False) or args.message is not None:
             timestamp, timezone = commit_time()
             sha = Tag(target_sha=sha, target_type=read_object(objects_dir, sha).OBJ_TYPE, tag_name=name,
-                      tagger=author_string(repo_root, warn=True), message=args.message or f"Annotated tag {name}",
+                      tagger=author_string(repo_root, warn=True), message=(args.message or f"Annotated tag {name}").strip("\n") + "\n",
                       timestamp=timestamp, timezone=timezone).write(objects_dir)
         create_tag(dg_dir, name, sha)
     except (FileExistsError, ValueError) as e:

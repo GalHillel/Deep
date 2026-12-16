@@ -13,7 +13,7 @@ from deep.core.errors import DeepCLIException, DeepError
 from deep.core.merge import find_lca
 from deep.core.rebase import RebaseConflictError, replay
 from deep.core.refs import get_current_branch, resolve_commit, resolve_head
-from deep.core.repository import find_repo, read_pseudo_ref, switch_to_commit
+from deep.core.repository import find_repo, operation_in_progress, switch_to_commit
 from deep.storage.index import read_index_no_lock
 from deep.storage.transaction import TransactionManager
 
@@ -60,7 +60,7 @@ def run(args) -> None:
             print("Current branch is up to date.")
             return
         from deep.core.status import compute_status
-        if (read_pseudo_ref(dg_dir, "MERGE_HEAD")
+        if (operation_in_progress(dg_dir)
                 or compute_status(repo_root, index=read_index_no_lock(dg_dir)).is_dirty):
             raise _fail("working directory not clean.")
 

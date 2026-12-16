@@ -16,6 +16,8 @@ messages. `DEEP_TRACE_PACKET=1` shows the conversation with a server.
 | Permission denied, SSH | Test with `ssh -T git@github.com`. Deep uses the same keys. |
 | `SSL: CERTIFICATE_VERIFY_FAILED` on macOS | Run `Install Certificates.command` from the Python folder in Applications. |
 | `p2p discover` finds nobody | Both sides need the same signing key and a network that allows UDP multicast. Many Wi-Fi networks do not. |
+| `GUARD: refused to run ...` | A pipeline tries to start another version control program. Deep does not do that; use the `deep` command. |
+| A repository made before 0.9 shows large files as modified | Those versions gave files over 128 KB an ID of their own. `deep commit -a` stores them again in the standard way. The old commits stay readable here, but cannot be cloned or pushed. |
 | Studio opens without styles or editor | It loads them from a CDN and needs internet access. |
 
 ## A damaged repository

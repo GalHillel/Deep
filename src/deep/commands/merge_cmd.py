@@ -22,8 +22,8 @@ from deep.core.hooks import run_hook
 from deep.core.identity import author_identity
 from deep.core.merge import MergeResult, find_lca, merge_commits
 from deep.core.refs import get_branch, get_current_branch, resolve_commit, resolve_head
-from deep.core.repository import (clear_merge_state, find_repo, read_pseudo_ref, switch_to_commit,
-                                  write_pseudo_ref)
+from deep.core.repository import (OPERATION_HEADS, clear_merge_state, find_repo, operation_in_progress,
+                                  require_no_operation, switch_to_commit, write_pseudo_ref)
 from deep.core.telemetry import TelemetryCollector, Timer
 from deep.core.worktree import build_tree, checkout_tree
 from deep.storage.index import FLAG_CONFLICT, make_entry, read_index_no_lock, write_index_no_lock
@@ -36,24 +36,25 @@ def _fail(message: str) -> DeepCLIException:
     return DeepCLIException(1)
 
 
-def abort(repo_root: Path) -> None:
-    """Give up a conflicted merge and return to the commit before it."""
+def abort(repo_root: Path, operation: str = "merge") -> None:
+    """Give up a conflicted merge, cherry-pick or revert and return to the commit before it."""
     dg_dir = repo_root / DEEP_DIR
     with TransactionManager(dg_dir) as tx:
         head = resolve_head(dg_dir)
-        if not read_pseudo_ref(dg_dir, "MERGE_HEAD") or not head:
-            raise _fail("there is no merge to abort (MERGE_HEAD missing).")
-        print("Aborting merge: resetting working directory and index to HEAD.")
-        switch_to_commit(repo_root, tx, "reset-hard", head, details="merge --abort", force=True,
+        found = operation_in_progress(dg_dir)
+        if not found or found[0] != operation or not head:
+            raise _fail(f"there is no {operation} to abort ({OPERATION_HEADS[operation]} missing).")
+        print(f"Aborting {operation}: resetting working directory and index to HEAD.")
+        switch_to_commit(repo_root, tx, "reset-hard", head, details=f"{operation} --abort", force=True,
                          save_orig_head=False)
         clear_merge_state(dg_dir)
 
 
 def stop_with_conflicts(repo_root: Path, tx: TransactionManager, result: MergeResult,
-                        merge_head: str, message: str, label: str) -> None:
-    """Put a conflicted merge into the index and the working directory."""
+                        other: str, message: str, label: str, operation: str = "merge") -> None:
+    """Put a conflicted merge, cherry-pick or revert into the index and the working directory."""
     dg_dir = repo_root / DEEP_DIR
-    tx.begin("merge-conflict", details=message)
+    tx.begin(f"{operation}-conflict", details=message)
     index = checkout_tree(repo_root, result.working_files(), read_index_no_lock(dg_dir))
     for conflict in result.conflicts:
         entry = conflict.ours or conflict.theirs
@@ -64,13 +65,15 @@ def stop_with_conflicts(repo_root: Path, tx: TransactionManager, result: MergeRe
     listing = "\n".join(f"#\t{c.path}" for c in result.conflicts)
     with AtomicWriter(dg_dir / "MERGE_MSG", mode="w") as aw:
         aw.write(f"{message}\n\n# Conflicts:\n{listing}\n")
-    write_pseudo_ref(dg_dir, "MERGE_HEAD", merge_head)
+    if operation != "merge":
+        write_pseudo_ref(dg_dir, "PICK_ONTO", str(resolve_head(dg_dir)))
+    write_pseudo_ref(dg_dir, OPERATION_HEADS[operation], other)
     tx.commit()
     for conflict in result.conflicts:
         print(conflict.describe(label), file=sys.stderr)
     print(f"Deep: CONFLICT in: {', '.join(c.path for c in result.conflicts)}", file=sys.stderr)
     print("Deep: fix conflicts, run 'deep add <file>' for each, and then run 'deep commit'.\n"
-          "Deep: to give up, run 'deep merge --abort'.", file=sys.stderr)
+          f"Deep: to give up, run 'deep {operation} --abort'.", file=sys.stderr)
 
 
 def run(args) -> None:
@@ -92,8 +95,7 @@ def run(args) -> None:
         raise _fail("merge branch required unless using --abort.")
 
     with TransactionManager(dg_dir) as tx, Timer(TelemetryCollector(dg_dir), "merge"):
-        if read_pseudo_ref(dg_dir, "MERGE_HEAD"):
-            raise _fail("a merge is already in progress. Commit it or run 'deep merge --abort'.")
+        require_no_operation(dg_dir)
         head = str(resolve_head(dg_dir))
         try:
             target = resolve_commit(dg_dir, revision)

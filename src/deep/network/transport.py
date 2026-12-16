@@ -19,9 +19,9 @@ from __future__ import annotations
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
+from pathlib import Path
 from typing import BinaryIO, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -95,10 +95,10 @@ def _ssh_command() -> list:
     if custom:
         return shlex.split(custom)
     if os.name == "nt":
-        # The ssh of Git for Windows handles agents and paths more reliably.
-        bundled = shutil.which("ssh", path=r"C:\Program Files\Git\usr\bin")
-        if bundled:
-            return [bundled]
+        # The one that belongs to Windows. PATH may list the copy of another program first.
+        system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe"
+        if system.is_file():
+            return [str(system)]
     return ["ssh"]
 
 

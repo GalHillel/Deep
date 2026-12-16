@@ -46,12 +46,13 @@ A new command needs a module in `commands/`, a parser and a dispatch entry in
 
 ## Releases
 
-1. Set the version in `src/deep/_version.py` and add a section to `CHANGELOG.md`.
+1. Set the version in `src/deep/_version.py`, add a section to `CHANGELOG.md`, and
+   change the addresses in `README.md` and `docs/INSTALL.md`. A test compares them.
 2. Merge to `main` and wait for CI.
-3. `git tag v0.9.0 && git push origin v0.9.0`
+3. `git tag v0.10.0 && git push origin v0.10.0`
 
 The release workflow runs the tests, builds the packages, installs and tries them
-on three systems and creates the GitHub release. It also publishes to PyPI if the
+on three systems, checks the independence from Git and creates the GitHub release. It also publishes to PyPI if the
 repository variable `PUBLISH_TO_PYPI` is `true`.
 
 By contributing you agree that your work is released under the [MIT License](LICENSE).

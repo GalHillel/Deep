@@ -11,7 +11,8 @@
 Deep is a distributed version control system written in pure Python. It has its
 own storage engine and its own implementation of Git's object format and network
 protocol, so it can clone from and push to GitHub without a `git` program on
-the machine.
+the machine. It is not a wrapper: no Git program or library is started, loaded or
+needed, and [every release is checked for that](https://github.com/GalHillel/Deep/blob/main/docs/architecture.md#independence-from-git).
 
 - **Same objects as Git.** A commit made with Deep has the same ID as the same
   commit made with Git. Histories survive a round trip byte for byte.
@@ -23,7 +24,7 @@ the machine.
 - **Includes a local web interface**, pull requests, issues and pipelines that
   are stored in the repository directory and work offline.
 
-> **Status: beta (0.9).** The suite covers crash recovery, concurrency and round
+> **Status: beta (0.10).** The suite covers crash recovery, concurrency and round
 > trips with Git on Windows, Linux and macOS, but the project has little real-world
 > mileage yet. Keep a Git remote or another backup of anything you care about.
 
@@ -32,7 +33,7 @@ the machine.
 Python 3.9 or newer is the only requirement.
 
 ```console
-pipx install https://github.com/GalHillel/Deep/releases/download/v0.9.0/deep_vcs-0.9.0-py3-none-any.whl
+pipx install https://github.com/GalHillel/Deep/releases/download/v0.10.0/deep_vcs-0.10.0-py3-none-any.whl
 deep version
 ```
 
@@ -87,6 +88,7 @@ for a gradual way to move a project, and how to move back.
 
 ```console
 deep rollback              # undo the last commit, merge, reset or rebase
+deep revert <id>           # undo a commit that others already have
 deep reset --hard <id>     # go to any commit; IDs are in "deep log"
 deep fsck                  # check every object, reference and the index
 deep doctor --fix          # move damaged objects out of the way
@@ -97,7 +99,7 @@ deep doctor --fix          # move damaged objects out of the way
 | Area | Commands |
 |---|---|
 | Daily work | `init` `add` `status` `diff` `commit` `log` `show` `blame` `rm` `mv` `reset` `stash` `tag` |
-| Branches | `branch` `checkout` `merge` `rebase` `graph` |
+| Branches | `branch` `checkout` `merge` `rebase` `cherry-pick` `revert` `graph` |
 | Remotes | `clone` `fetch` `pull` `push` `sync` `remote` `ls-remote` `mirror` `daemon` |
 | Integrity | `fsck` `verify` `doctor` `rollback` `gc` `repack` `maintenance` `commit-graph` `audit` |
 | Platform | `studio` `pr` `issue` `pipeline` `server` `repo` `user` `auth` |
@@ -120,7 +122,7 @@ nothing leaves your machine.
 - **Line endings are stored as they are.** There is no `core.autocrlf` and no
   `.gitattributes`. On Windows, use an editor that keeps LF in shared projects.
 - **Not implemented:** submodules (the reference is kept, the content is not
-  fetched), Git LFS, `cherry-pick`, `revert`, interactive rebase, `add -p`,
+  fetched), Git LFS, interactive rebase, `add -p`, `bisect`, worktrees,
   deleting a remote branch, SHA-256 repositories.
 - **Signatures are HMACs.** `commit --sign` proves that nobody without the shared
   key altered a commit. It is not a GPG signature and GitHub does not show it as

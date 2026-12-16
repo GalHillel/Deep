@@ -177,6 +177,7 @@ class PackStore:
         self._stamp: Optional[tuple] = None
         self._bases: "OrderedDict[str, bytes]" = OrderedDict()
         self._bases_size = 0
+        self._intact: Dict[str, bool] = {}
 
     def refresh(self) -> bool:
         """Re-scan the pack directory. Returns True if anything changed."""
@@ -270,6 +271,26 @@ class PackStore:
                 if not self.refresh():
                     raise
 
+    def _has_old_id(self, raw: bytes, pack_id: str) -> bool:
+        """Whether a blob is listed under another ID on purpose, not by damage.
+
+        Versions before 0.9 gave large files the ID of their list of chunks,
+        and kept it when they packed the content. The checksum of the whole
+        pack tells such a file from a damaged one.
+        """
+        if not raw.startswith(b"blob "):
+            return False
+        if pack_id not in self._intact:
+            digest = hashlib.sha1()
+            with open(self.pack_path(pack_id), "rb") as f:
+                left = os.fstat(f.fileno()).st_size - 20
+                while left > 0:
+                    chunk = f.read(min(left, 1 << 20))
+                    digest.update(chunk)
+                    left -= len(chunk) or left
+                self._intact[pack_id] = f.read(20) == digest.digest()
+        return self._intact[pack_id]
+
     def _materialize(self, sha: str, pack_id: str, offset: int) -> bytes:
         table = self._tables.get(pack_id)
         deltas: List[bytes] = []
@@ -295,7 +316,7 @@ class PackStore:
                 offset = base_offset
         for payload in reversed(deltas):
             raw = apply_delta(raw, payload)
-        if hashlib.sha1(raw).hexdigest() != sha:
+        if hashlib.sha1(raw).hexdigest() != sha and not self._has_old_id(raw, pack_id):
             raise odb.ObjectCorruptError(
                 f"Corrupt object {sha} in pack-{pack_id} (hash mismatch).")
         self._remember_base(sha, raw)
@@ -436,7 +457,7 @@ def _write_plain(f: BinaryIO, count: int, raws: Iterable[bytes]) -> Tuple[Dict[s
     return offsets, digest.hexdigest()
 
 
-def _verify_entries(f: BinaryIO, offsets: Dict[str, int]) -> None:
+def _verify_entries(f: BinaryIO, offsets: Dict[str, int], objects_dir: Path) -> None:
     """Read every object back from a new pack and check its hash."""
     cache: "OrderedDict[str, bytes]" = OrderedDict()
 
@@ -447,7 +468,7 @@ def _verify_entries(f: BinaryIO, offsets: Dict[str, int]) -> None:
             raise PackError("Delta chain too deep")
         base, payload = _read_entry(f, offsets[sha])
         raw = payload if base is None else apply_delta(load(base, depth + 1), payload)
-        if hashlib.sha1(raw).hexdigest() != sha:
+        if hashlib.sha1(raw).hexdigest() != sha and raw != odb.read_serialized(objects_dir, sha):
             raise PackError(f"Verification of new pack failed for {sha}")
         cache[sha] = raw
         while len(cache) > 4 * DELTA_WINDOW:
@@ -498,7 +519,7 @@ class PackWriter:
                 offsets, pack_id = write(f)
                 f.flush()
                 os.fsync(f.fileno())
-                _verify_entries(f, offsets)
+                _verify_entries(f, offsets, self.objects_dir)
             pack_path = self.pack_dir / f"pack-{pack_id}.pack"
             if pack_path.exists():
                 tmp.unlink()

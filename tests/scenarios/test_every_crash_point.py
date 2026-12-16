@@ -54,6 +54,8 @@ def head(root):
     ["merge", "diverged"],
     ["reset", "--hard", "topic"],
     ["rebase", "diverged"],
+    ["cherry-pick", "diverged"],
+    ["revert", "HEAD~1"],
 ], ids=" ".join)
 def test_every_crash_point(tmp_path, monkeypatch, command):
     origin = tmp_path / "origin"
@@ -78,6 +80,9 @@ def test_every_crash_point(tmp_path, monkeypatch, command):
     main(["checkout", "main"])
     if command[-1] == "diverged":
         commit("ours", {"a.txt": "3"})
+    if command[0] == "revert":
+        commit("to revert", {"b.txt": "3", "f.txt": "1"})
+        commit("after it", {"a.txt": "3"})
     main(["checkout", "-b", "topic"])
     commit("topic", {"a.txt": "2", "gone/c.txt": None, "new/e.txt": "1"})
     main(["checkout", "main"])

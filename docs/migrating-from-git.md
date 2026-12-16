@@ -68,7 +68,8 @@ HTTPS.
 | `git switch`, `git restore` | `deep checkout`, `deep reset FILE` |
 | `git reflog` | `deep rollback`, `ORIG_HEAD` |
 | `git rebase` stops at a conflict | `deep rebase` changes nothing and reports it; merge instead |
-| `git cherry-pick`, `git revert`, `git bisect`, `git add -p`, `git worktree` | not available |
+| `git cherry-pick`, `git revert` | `deep cherry-pick`, `deep revert`, also with `-m`, `-x` and `--abort` |
+| `git bisect`, `git add -p`, `git worktree` | not available |
 | `git push origin :branch` | not available; delete the branch on the server |
 | `git gc` deletes after two weeks | `deep gc` moves to `.deep/quarantine`, deletes after two weeks |
 | `pack-*.pack` in Git's format | Deep's own format; Git's is used for transfers |

@@ -22,16 +22,15 @@ def run(args) -> None:
     print(f"Deep {__version__}, Python {platform.python_version()}, {platform.platform()}")
     print(f"Timing a temporary repository with {args.files} files and {args.commits} further commits...\n", flush=True)
     try:
-        results = run_benchmark(args.files, args.commits, args.compare_git)
+        results = run_benchmark(args.files, args.commits)
     except subprocess.CalledProcessError as exc:
         print(f"Deep: error: {exc}\n{exc.stderr.decode('utf-8', 'replace')}", file=sys.stderr)
         raise DeepCLIException(1)
     except OSError as exc:
         print(f"Deep: error: {exc}", file=sys.stderr)
         raise DeepCLIException(1)
-    print(f"{'':<38}" + "".join(f"{tool:>10}" for tool in results))
-    for step in results["deep"]:
-        print(f"{step:<38}" + "".join(f"{times[step]:>9.2f}s" for times in results.values()))
+    for step, seconds in results.items():
+        print(f"{step:<38}{seconds:>9.2f}s")
     if args.report:
         Path("benchmark_report.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
         print("\nSaved benchmark_report.json")

@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Tuple
 from deep.core.linediff import is_binary, merge3
 from deep.core.worktree import (EXECUTABLE, FileMap, REGULAR, build_tree, commit_files, flatten_tree)
 from deep.storage import odb
-from deep.storage.objects import Tree, TreeEntry, read_object
+from deep.storage.objects import Tree, TreeEntry, fetch_promised, read_object
 
 Entry = Tuple[str, str]  #: (mode, object ID)
 
@@ -63,7 +63,11 @@ def merge_files(objects_dir: Path, base: FileMap, ours: FileMap, theirs: FileMap
                 our_label: str = "OURS", their_label: str = "THEIRS") -> MergeResult:
     """Merge two file maps against their common ancestor."""
     result = MergeResult()
-    for path in sorted(base.keys() | ours.keys() | theirs.keys()):
+    paths = sorted(base.keys() | ours.keys() | theirs.keys())
+    sides = [[side.get(path) for side in (base, ours, theirs)] for path in paths]
+    fetch_promised(objects_dir, [entry[1] for three in sides if None not in three and len(set(three)) == 3
+                                 for entry in three if entry[0] in (REGULAR, EXECUTABLE)])
+    for path in paths:
         b, o, t = base.get(path), ours.get(path), theirs.get(path)
         if o == t or b == t:
             merged = o

@@ -54,7 +54,7 @@ def test_same_as_git(tmp_path, monkeypatch, capsys):
     source.mkdir()
 
     def git(*args):
-        runtime_guard.deactivate()
+        runtime_guard._active = False
         return subprocess.run(["git", "-c", "user.name=A", "-c", "user.email=a@example.com",
                                "-c", "core.autocrlf=false", *args],
                               cwd=source, check=True, capture_output=True, text=True, encoding="utf-8").stdout

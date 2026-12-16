@@ -23,7 +23,7 @@ from deep.core.worktree import (GITLINK, FileMap, commit_files, entry_matches, f
                                 lstat, read_file)
 from deep.storage import odb
 from deep.storage.index import read_index
-from deep.storage.objects import Commit, Tag, Tree, read_object
+from deep.storage.objects import Commit, Tag, Tree, fetch_promised, read_object
 
 
 @dataclass
@@ -119,8 +119,11 @@ def _tree_files(objects_dir: Path, sha: str) -> FileMap:
 
 
 def compare_files(objects_dir: Path, old: FileMap, new: FileMap) -> List[FileChange]:
+    paths = [path for path in sorted(old.keys() | new.keys()) if old.get(path) != new.get(path)]
+    fetch_promised(objects_dir, [entry[1] for path in paths for entry in (old.get(path), new.get(path))
+                                 if entry and entry[0] != GITLINK])
     return [FileChange(path, _stored(objects_dir, old.get(path)), _stored(objects_dir, new.get(path)))
-            for path in sorted(old.keys() | new.keys()) if old.get(path) != new.get(path)]
+            for path in paths]
 
 
 def tree_changes(dg_dir: Path, old_sha: Optional[str], new_sha: str) -> List[FileChange]:

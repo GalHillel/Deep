@@ -265,6 +265,11 @@ class TestRuntimeGuard:
         assert _contains_forbidden(["python", "script.py"]) is False
         assert _contains_forbidden("echo hello") is False
         assert _contains_forbidden(["ls", "-la"]) is False
+        for hidden in (["sh", "-c", "cd x && git push"], ["env", "A=1", "git", "log"], 'cmd.exe /c "git status"',
+                       [r"C:\Program Files\Git\cmd\git.exe", "gc"], ["git-upload-pack", "x"], "echo $(git log)", ["hg", "log"]):
+            assert _contains_forbidden(hidden) is True, hidden
+        for allowed in (["ssh", "host", "git-upload-pack '/x'"], "echo git", ["python", "git.py"], ["code", "/home/me/git"]):
+            assert _contains_forbidden(allowed) is False, allowed
 
         # Test that the guard is active
         activate()
