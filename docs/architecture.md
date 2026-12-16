@@ -5,6 +5,11 @@ a short description of its own job; this page is the map.
 
 ## Layers
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/system-architecture-dark.svg">
+  <img src="media/system-architecture-light.svg" width="100%" alt="Two front ends use one core, the core uses storage and network.">
+</picture>
+
 ```
 src/deep/
 ├── cli/        argument parser; loads only the module of the command that runs
@@ -43,6 +48,11 @@ Calls go downwards. `web/` and `commands/` are two front ends of the same core.
 
 ## Objects
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/object-storage-dark.svg">
+  <img src="media/object-storage-light.svg" width="100%" alt="Two commits, their trees and blobs with real IDs. An unchanged file is shared.">
+</picture>
+
 `storage/objects.py` defines blobs, trees, commits and tags. They are serialised
 exactly as in Git:
 
@@ -60,6 +70,11 @@ the loose directories first and then in the packs, and compares the hash with th
 name before returning anything. A damaged object is an error, never wrong data.
 
 ### Packs
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/packfiles-and-deltas-dark.svg">
+  <img src="media/packfiles-and-deltas-light.svg" width="100%" alt="From loose objects to a pack, the two delta instructions, and the lookup of one object.">
+</picture>
 
 `storage/pack.py` stores many objects in one file. Objects of the same kind are
 sorted by path and size, and each one is compared with the previous ten. If a
@@ -100,6 +115,11 @@ every file.
 
 ## Transactions and crashes
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/write-ahead-log-dark.svg">
+  <img src="media/write-ahead-log-light.svg" width="100%" alt="The five steps of a change, and what the next command does if the process dies after each one.">
+</picture>
+
 Three rules make an interrupted command harmless:
 
 1. **Files are replaced, not edited.** `AtomicWriter` writes a temporary file,
@@ -119,6 +139,11 @@ TransactionManager                        .deep/txlog
   release locks in reverse order
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/crash-recovery-dark.svg">
+  <img src="media/crash-recovery-light.svg" width="100%" alt="How the next command decides between going forward, going back and leaving things alone.">
+</picture>
+
 If the process dies in between, the next `deep` command finds a `BEGIN` without an
 end and settles it under the repository lock (`TransactionLog.recover`):
 
@@ -132,6 +157,11 @@ Finishing is idempotent, so a crash during recovery is handled the same way. Fil
 the user edited in the meantime are not overwritten.
 
 ### Locks
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/atomic-writes-and-locks-dark.svg">
+  <img src="media/atomic-writes-and-locks-light.svg" width="100%" alt="Replacing a file atomically, the order of the locks, and taking over the lock of a dead process.">
+</picture>
 
 A lock is a file created with `O_CREAT | O_EXCL`, which works across processes on
 every platform. It contains the PID of its owner. If that process no longer
@@ -153,6 +183,16 @@ alternate data streams and trailing dots. Files are not written through symbolic
 links.
 
 ## Merging
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/merge-workflow-dark.svg">
+  <img src="media/merge-workflow-light.svg" width="100%" alt="Three versions of every file are compared, then merged line by line. What is left becomes a conflict.">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/commit-graph-dark.svg">
+  <img src="media/commit-graph-light.svg" width="100%" alt="A real history with branches, merges and the merge base of two branches.">
+</picture>
 
 `core/dag.py` finds the common ancestors. Both sides are walked back with a queue
 ordered by date, marking each commit with the sides that reach it. With the
@@ -176,6 +216,11 @@ recursively.
 
 ## Network
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/deep-and-github-dark.svg">
+  <img src="media/deep-and-github-light.svg" width="100%" alt="The messages between Deep and GitHub during a fetch and a push.">
+</picture>
+
 `network/client.get_remote_client` chooses by address:
 
 | Remote | Client | Protocol |
@@ -196,6 +241,11 @@ only when the server confirmed the reference.
 HTTPS uses `urllib`. SSH starts the system's `ssh`.
 
 ## Independence from Git
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/git-independence-dark.svg">
+  <img src="media/git-independence-light.svg" width="100%" alt="A client without Git, a server with real Git, recorders, and the counts of the 0.10.0 release run.">
+</picture>
 
 Deep shares formats with Git, not code. It starts these programs only: its own
 Python (`server`, `benchmark`, `sandbox`, Python hooks), `ssh`, your editor, and

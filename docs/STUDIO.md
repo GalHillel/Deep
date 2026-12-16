@@ -12,6 +12,13 @@ diffs, create, switch and merge branches, stash, and work with local pull
 requests and issues. It follows the same rules as the command line: switching a
 branch, for instance, stops if it would overwrite unsaved changes.
 
+| | |
+|---|---|
+| ![The working tree: staged and unstaged files, and the diff of each](media/studio-changes.webp) | ![The commit graph with the details of one commit](media/studio-commit.webp) |
+| **Changes.** Stage or unstage single files and commit. | **Commit graph.** Zoom with the wheel, click a commit for its author, message and files. |
+| ![File explorer, editor and outline](media/studio-editor.webp) | ![A pull request with a discussion](media/studio-pull-request.webp) |
+| **Code.** Edit files; changed ones are marked. | **Pull requests and issues.** Stored in `.deep`, on your machine only. |
+
 Good to know:
 
 - It needs **internet access**, because the editor, the graph component and the
